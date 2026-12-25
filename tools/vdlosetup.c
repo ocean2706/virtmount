@@ -108,8 +108,35 @@ int main(int argc, char **argv)
 	}
 
 	if (all || find) {
-		fprintf(stderr, "vdlosetup: --all/--find not implemented yet (pass /dev/vdloop0 explicitly)\n");
-		return 1;
+		char path[32];
+		for (int i = 0; i < 16; i++) {
+			snprintf(path, sizeof(path), "/dev/vdloop%d", i);
+			if (access(path, F_OK) != 0)
+				continue;
+			int fd = open(path, O_RDONLY);
+			if (fd < 0)
+				continue;
+			struct vdloop_config cfg = {0};
+			if (ioctl(fd, VDLOOP_GET_STATUS, &cfg) == 0) {
+				if (find && cfg.version == 0) {
+					printf("%s\n", path);
+					close(fd);
+					return 0;
+				}
+				if (all && cfg.version != 0) {
+					printf("%s: format=%u flags=0x%x sector_size=%u offset=%llu size_limit=%llu\n",
+					       path, cfg.format, cfg.flags, cfg.sector_size,
+					       (unsigned long long)cfg.offset,
+					       (unsigned long long)cfg.size_limit);
+				}
+			}
+			close(fd);
+		}
+		if (find) {
+			fprintf(stderr, "vdlosetup: no free vdloop device found\n");
+			return 1;
+		}
+		return 0;
 	}
 
 	if (optind >= argc) {

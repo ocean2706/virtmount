@@ -356,7 +356,7 @@ static int __init vdloop_init(void)
 		goto err_unreg;
 	}
 	mutex_init(&lo->lock);
-	lo->wq = alloc_workqueue(VDLOOP_NAME, WQ_MEM_RECLAIM, 0);
+	lo->wq = alloc_workqueue(VDLOOP_NAME, WQ_MEM_RECLAIM | WQ_UNBOUND, 0);
 	if (!lo->wq) {
 		ret = -ENOMEM;
 		goto err_free;
@@ -378,7 +378,7 @@ static int __init vdloop_init(void)
 
 	lo->disk->major = vdloop_major;
 	lo->disk->first_minor = 0;
-	lo->disk->minors = 1;
+	lo->disk->minors = 16;
 	lo->disk->fops = &vdloop_fops;
 	lo->disk->private_data = lo;
 	snprintf(lo->disk->disk_name, DISK_NAME_LEN, "vdloop0");

@@ -9,3 +9,5 @@
 Module.symvers
 modules.order
 tools/vdlosetup
+*.vdi
+test.vdi
