@@ -13,6 +13,8 @@
 #include "vhdx_format.h"
 #include "vmdk_format.h"
 
+#define VDLOSETUP_VERSION "0.2.0"
+
 static enum vdloop_format detect_format(const char *path, const char *fmt_arg)
 {
 	if (fmt_arg) {
@@ -20,7 +22,8 @@ static enum vdloop_format detect_format(const char *path, const char *fmt_arg)
 		if (strcmp(fmt_arg, "vdi") == 0) return VDLOOP_FMT_VDI;
 		if (strcmp(fmt_arg, "qcow2") == 0) return VDLOOP_FMT_QCOW2;
 		if (strcmp(fmt_arg, "vmdk") == 0) return VDLOOP_FMT_VMDK;
-		if (strcmp(fmt_arg, "vhdx") == 0) return VDLOOP_FMT_VHDX;
+		if (strcmp(fmt_arg, "vhdx") == 0 || strcmp(fmt_arg, "vpc") == 0)
+			return VDLOOP_FMT_VHDX;
 		fprintf(stderr, "Unknown format: %s\n", fmt_arg);
 		exit(1);
 	}
@@ -29,7 +32,8 @@ static enum vdloop_format detect_format(const char *path, const char *fmt_arg)
 		if (strcasecmp(ext, ".vdi") == 0) return VDLOOP_FMT_VDI;
 		if (strcasecmp(ext, ".qcow2") == 0) return VDLOOP_FMT_QCOW2;
 		if (strcasecmp(ext, ".vmdk") == 0) return VDLOOP_FMT_VMDK;
-		if (strcasecmp(ext, ".vhdx") == 0 || strcasecmp(ext, ".vpc") == 0) return VDLOOP_FMT_VHDX;
+		if (strcasecmp(ext, ".vhdx") == 0 || strcasecmp(ext, ".vpc") == 0)
+			return VDLOOP_FMT_VHDX;
 	}
 	return VDLOOP_FMT_RAW;
 }
@@ -38,36 +42,74 @@ static void usage(const char *prog)
 {
 	fprintf(stderr,
 		"Usage:\n"
-		"  %s [-r] [--format raw|vdi|qcow2|vmdk|vhdx] <vdloop_dev> <image>\n"
+		"  %s [options] <vdloop_dev> <image>\n"
 		"  %s -d <vdloop_dev>\n"
-		"  %s -s <vdloop_dev>\n",
+		"  %s -s <vdloop_dev>\n"
+		"\n"
+		"Options:\n"
+		"  -a, --all                  list all used devices\n"
+		"  -d, --detach <dev>         detach a vdloop device\n"
+		"  -f, --find                 find first unused device\n"
+		"  -s, --status <dev>         show device status\n"
+		"  -F, --format <fmt>         image format (raw|vdi|qcow2|vmdk|vhdx|vpc)\n"
+		"  -o, --offset <num>         start at byte offset <num> into image\n"
+		"      --sizelimit <num>      limit device to <num> bytes\n"
+		"  -b, --sector-size <num>    logical sector size (512 or 4096)\n"
+		"  -P, --partscan             enable partition scanning\n"
+		"  -r, --read-only            set up a read-only device\n"
+		"  -v, --verbose              verbose mode\n"
+		"  -h, --help                 display this help\n"
+		"  -V, --version              display version\n",
 		prog, prog, prog);
 }
 
 int main(int argc, char **argv)
 {
-	int detach = 0, status = 0, ro = 0;
+	int detach = 0, status = 0, ro = 0, find = 0, all = 0, partscan = 0, verbose = 0;
+	unsigned long long offset = 0, sizelimit = 0;
+	unsigned int sector_size = 512;
 	const char *fmt_arg = NULL;
 
 	static struct option long_opts[] = {
-		{"detach", no_argument, 0, 'd'},
-		{"status", no_argument, 0, 's'},
-		{"read-only", no_argument, 0, 'r'},
-		{"format", required_argument, 0, 'f'},
-		{"help", no_argument, 0, 'h'},
+		{"all",         no_argument,       0, 'a'},
+		{"detach",      no_argument,       0, 'd'},
+		{"find",        no_argument,       0, 'f'},
+		{"status",      no_argument,       0, 's'},
+		{"format",      required_argument, 0, 'F'},
+		{"offset",      required_argument, 0, 'o'},
+		{"sizelimit",   required_argument, 0, 1000},
+		{"sector-size", required_argument, 0, 'b'},
+		{"partscan",    no_argument,       0, 'P'},
+		{"read-only",   no_argument,       0, 'r'},
+		{"verbose",     no_argument,       0, 'v'},
+		{"help",        no_argument,       0, 'h'},
+		{"version",     no_argument,       0, 'V'},
 		{0, 0, 0, 0}
 	};
 
 	int c;
-	while ((c = getopt_long(argc, argv, "dsrf:h", long_opts, NULL)) != -1) {
+	while ((c = getopt_long(argc, argv, "adfsF:o:b:PrvhV", long_opts, NULL)) != -1) {
 		switch (c) {
+		case 'a': all = 1; break;
 		case 'd': detach = 1; break;
+		case 'f': find = 1; break;
 		case 's': status = 1; break;
+		case 'F': fmt_arg = optarg; break;
+		case 'o': offset = strtoull(optarg, NULL, 0); break;
+		case 1000: sizelimit = strtoull(optarg, NULL, 0); break;
+		case 'b': sector_size = (unsigned int)strtoul(optarg, NULL, 0); break;
+		case 'P': partscan = 1; break;
 		case 'r': ro = 1; break;
-		case 'f': fmt_arg = optarg; break;
+		case 'v': verbose = 1; break;
+		case 'V': printf("vdlosetup %s\n", VDLOSETUP_VERSION); return 0;
 		case 'h': usage(argv[0]); return 0;
 		default: usage(argv[0]); return 1;
 		}
+	}
+
+	if (all || find) {
+		fprintf(stderr, "vdlosetup: --all/--find not implemented yet (pass /dev/vdloop0 explicitly)\n");
+		return 1;
 	}
 
 	if (optind >= argc) {
@@ -88,6 +130,8 @@ int main(int argc, char **argv)
 			close(dev_fd);
 			return 1;
 		}
+		if (verbose)
+			printf("Detached %s\n", dev_path);
 		close(dev_fd);
 		return 0;
 	}
@@ -99,8 +143,9 @@ int main(int argc, char **argv)
 			close(dev_fd);
 			return 1;
 		}
-		printf("version=%u format=%u flags=0x%x sector_size=%u\n",
-		       cfg.version, cfg.format, cfg.flags, cfg.sector_size);
+		printf("version=%u format=%u flags=0x%x sector_size=%u offset=%llu size_limit=%llu\n",
+		       cfg.version, cfg.format, cfg.flags, cfg.sector_size,
+		       (unsigned long long)cfg.offset, (unsigned long long)cfg.size_limit);
 		close(dev_fd);
 		return 0;
 	}
@@ -122,8 +167,10 @@ int main(int argc, char **argv)
 	struct vdloop_config cfg = {
 		.version = VDLOOP_UAPI_VERSION,
 		.format = detect_format(img_path, fmt_arg),
-		.flags = ro ? 1 : 0,
-		.sector_size = 512,
+		.flags = (ro ? 1U : 0U) | (partscan ? 2U : 0U),
+		.sector_size = sector_size,
+		.offset = offset,
+		.size_limit = sizelimit,
 		.fd = img_fd,
 	};
 
@@ -133,6 +180,9 @@ int main(int argc, char **argv)
 		close(dev_fd);
 		return 1;
 	}
+
+	if (verbose)
+		printf("Attached %s -> %s (format=%u)\n", img_path, dev_path, cfg.format);
 
 	close(img_fd);
 	close(dev_fd);
