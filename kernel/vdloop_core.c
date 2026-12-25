@@ -1,0 +1,426 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * vdloop.c - Virtual Disk Loop block device driver (Linux 6.x+ blk-mq)
+ */
+
+#include <linux/module.h>
+#include <linux/kernel.h>
+#include <linux/init.h>
+#include <linux/blkdev.h>
+#include <linux/blk-mq.h>
+#include <linux/fs.h>
+#include <linux/file.h>
+#include <linux/mutex.h>
+#include <linux/slab.h>
+#include <linux/mm.h>
+#include <linux/workqueue.h>
+
+#include "vdloop_uapi.h"
+#include "vdi_format.h"
+#include "vd_backend_iface.h"
+
+#define VDLOOP_NAME "vdloop"
+
+struct vdloop_vdi_state {
+	struct vdi_header hdr;
+	u32 *bmap;
+	u32 block_size;
+	u32 blocks_in_image;
+	u64 offset_data;
+};
+
+struct vdloop_device {
+	int number;
+	struct gendisk *disk;
+	struct blk_mq_tag_set tag_set;
+	struct file *backing_file;
+	struct vdloop_config cfg;
+	const struct vdloop_fmt_ops *fmt_ops;
+	void *fmt_priv;
+	struct mutex lock;
+	struct workqueue_struct *wq;
+};
+
+static int raw_open(struct vdloop_device *lo, struct file *file, u64 *virtual_size)
+{
+	*virtual_size = i_size_read(file_inode(file));
+	return 0;
+}
+
+static void raw_close(struct vdloop_device *lo) {}
+
+static int raw_read(struct vdloop_device *lo, void *buf, size_t len, loff_t pos)
+{
+	ssize_t ret = kernel_read(lo->backing_file, buf, len, &pos);
+	return (ret < 0) ? (int)ret : 0;
+}
+
+static int raw_write(struct vdloop_device *lo, const void *buf, size_t len, loff_t pos)
+{
+	ssize_t ret = kernel_write(lo->backing_file, buf, len, &pos);
+	return (ret < 0) ? (int)ret : 0;
+}
+
+static int raw_flush(struct vdloop_device *lo)
+{
+	return vfs_fsync(lo->backing_file, 0);
+}
+
+static const struct vdloop_fmt_ops raw_fmt_ops = {
+	.name  = "raw",
+	.open  = raw_open,
+	.close = raw_close,
+	.read  = raw_read,
+	.write = raw_write,
+	.flush = raw_flush,
+};
+
+static int vdi_open(struct vdloop_device *lo, struct file *file, u64 *virtual_size)
+{
+	struct vdloop_vdi_state *st;
+	loff_t pos = 0;
+	size_t bmap_bytes;
+	ssize_t n;
+
+	st = kzalloc(sizeof(*st), GFP_KERNEL);
+	if (!st)
+		return -ENOMEM;
+
+	n = kernel_read(file, &st->hdr, sizeof(st->hdr), &pos);
+	if (n != sizeof(st->hdr) || le32_to_cpu(st->hdr.signature) != VDI_SIGNATURE) {
+		kfree(st);
+		return -EINVAL;
+	}
+
+	st->block_size = le32_to_cpu(st->hdr.block_size);
+	st->blocks_in_image = le32_to_cpu(st->hdr.blocks_in_image);
+	st->offset_data = le32_to_cpu(st->hdr.offset_data);
+	*virtual_size = le64_to_cpu(st->hdr.disk_size);
+
+	bmap_bytes = (size_t)st->blocks_in_image * sizeof(u32);
+	st->bmap = kvmalloc(bmap_bytes, GFP_KERNEL);
+	if (!st->bmap) {
+		kfree(st);
+		return -ENOMEM;
+	}
+
+	pos = le32_to_cpu(st->hdr.offset_bmap);
+	n = kernel_read(file, st->bmap, bmap_bytes, &pos);
+	if (n != (ssize_t)bmap_bytes) {
+		kvfree(st->bmap);
+		kfree(st);
+		return -EIO;
+	}
+
+	lo->fmt_priv = st;
+	return 0;
+}
+
+static void vdi_close(struct vdloop_device *lo)
+{
+	struct vdloop_vdi_state *st = lo->fmt_priv;
+
+	if (st) {
+		kvfree(st->bmap);
+		kfree(st);
+		lo->fmt_priv = NULL;
+	}
+}
+
+static int vdi_read(struct vdloop_device *lo, void *buf, size_t len, loff_t pos)
+{
+	struct vdloop_vdi_state *st = lo->fmt_priv;
+	u32 blk_idx = (u32)(pos / st->block_size);
+	u32 blk_off = (u32)(pos % st->block_size);
+	u32 phys_blk;
+	loff_t phys_pos;
+	ssize_t ret;
+
+	if (blk_idx >= st->blocks_in_image)
+		return -EIO;
+
+	phys_blk = le32_to_cpu(st->bmap[blk_idx]);
+	if (!VDI_IS_ALLOCATED(phys_blk)) {
+		memset(buf, 0, len);
+		return 0;
+	}
+
+	phys_pos = st->offset_data + ((loff_t)phys_blk * st->block_size) + blk_off;
+	ret = kernel_read(lo->backing_file, buf, len, &phys_pos);
+	return (ret < 0) ? (int)ret : 0;
+}
+
+static int vdi_write(struct vdloop_device *lo, const void *buf, size_t len, loff_t pos)
+{
+	struct vdloop_vdi_state *st = lo->fmt_priv;
+	u32 blk_idx = (u32)(pos / st->block_size);
+	u32 blk_off = (u32)(pos % st->block_size);
+	u32 phys_blk;
+	loff_t phys_pos, bmap_pos;
+	ssize_t ret;
+
+	if (blk_idx >= st->blocks_in_image)
+		return -EIO;
+
+	phys_blk = le32_to_cpu(st->bmap[blk_idx]);
+	if (!VDI_IS_ALLOCATED(phys_blk)) {
+		__le32 le_blk;
+		u32 new_blk = le32_to_cpu(st->hdr.blocks_allocated);
+
+		phys_blk = new_blk;
+		le_blk = cpu_to_le32(new_blk);
+		st->bmap[blk_idx] = le_blk;
+		st->hdr.blocks_allocated = cpu_to_le32(new_blk + 1);
+
+		bmap_pos = le32_to_cpu(st->hdr.offset_bmap) + ((loff_t)blk_idx * sizeof(u32));
+		ret = kernel_write(lo->backing_file, &le_blk, sizeof(le_blk), &bmap_pos);
+		if (ret < 0)
+			return (int)ret;
+	}
+
+	phys_pos = st->offset_data + ((loff_t)phys_blk * st->block_size) + blk_off;
+	ret = kernel_write(lo->backing_file, buf, len, &phys_pos);
+	return (ret < 0) ? (int)ret : 0;
+}
+
+static const struct vdloop_fmt_ops vdi_fmt_ops = {
+	.name  = "vdi",
+	.open  = vdi_open,
+	.close = vdi_close,
+	.read  = vdi_read,
+	.write = vdi_write,
+	.flush = raw_flush,
+};
+
+static int vdloop_major;
+
+static int vdloop_set_fd(struct vdloop_device *lo, struct vdloop_config __user *arg)
+{
+	struct vdloop_config cfg;
+	struct file *file;
+	const struct vdloop_fmt_ops *ops;
+	u64 vsize = 0;
+	int ret;
+
+	if (copy_from_user(&cfg, arg, sizeof(cfg)))
+		return -EFAULT;
+	if (cfg.version != VDLOOP_UAPI_VERSION)
+		return -EINVAL;
+
+	ops = (cfg.format == VDLOOP_FMT_VDI) ? &vdi_fmt_ops : &raw_fmt_ops;
+	file = fget(cfg.fd);
+	if (!file)
+		return -EBADF;
+
+	mutex_lock(&lo->lock);
+	if (lo->backing_file) {
+		mutex_unlock(&lo->lock);
+		fput(file);
+		return -EBUSY;
+	}
+	ret = ops->open(lo, file, &vsize);
+	if (ret) {
+		mutex_unlock(&lo->lock);
+		fput(file);
+		return ret;
+	}
+	lo->backing_file = file;
+	lo->fmt_ops = ops;
+	lo->cfg = cfg;
+	set_capacity(lo->disk, vsize >> 9);
+	mutex_unlock(&lo->lock);
+	return 0;
+}
+
+static int vdloop_clr_fd(struct vdloop_device *lo)
+{
+	struct file *filp;
+
+	mutex_lock(&lo->lock);
+	filp = lo->backing_file;
+	if (!filp) {
+		mutex_unlock(&lo->lock);
+		return -ENXIO;
+	}
+	if (lo->fmt_ops && lo->fmt_ops->close)
+		lo->fmt_ops->close(lo);
+	lo->backing_file = NULL;
+	lo->fmt_ops = NULL;
+	memset(&lo->cfg, 0, sizeof(lo->cfg));
+	set_capacity(lo->disk, 0);
+	mutex_unlock(&lo->lock);
+
+	fput(filp);
+	return 0;
+}
+
+static int vdloop_ioctl(struct block_device *bdev, blk_mode_t mode,
+			unsigned int cmd, unsigned long arg)
+{
+	struct vdloop_device *lo = bdev->bd_disk->private_data;
+
+	switch (cmd) {
+	case VDLOOP_SET_FD:
+		return vdloop_set_fd(lo, (struct vdloop_config __user *)arg);
+	case VDLOOP_CLR_FD:
+		return vdloop_clr_fd(lo);
+	case VDLOOP_GET_STATUS:
+		if (copy_to_user((void __user *)arg, &lo->cfg, sizeof(lo->cfg)))
+			return -EFAULT;
+		return 0;
+	default:
+		return -ENOTTY;
+	}
+}
+
+static const struct block_device_operations vdloop_fops = {
+	.owner = THIS_MODULE,
+	.ioctl = vdloop_ioctl,
+};
+
+struct vdloop_cmd {
+	struct work_struct work;
+	struct request *rq;
+};
+
+static void vdloop_handle_rq(struct work_struct *work)
+{
+	struct vdloop_cmd *cmd = container_of(work, struct vdloop_cmd, work);
+	struct request *rq = cmd->rq;
+	struct vdloop_device *lo = rq->q->queuedata;
+	struct bio_vec bvec;
+	struct req_iterator iter;
+	loff_t pos = (loff_t)blk_rq_pos(rq) << 9;
+	int ret = 0;
+
+	if (req_op(rq) == REQ_OP_FLUSH) {
+		if (lo->fmt_ops && lo->fmt_ops->flush)
+			ret = lo->fmt_ops->flush(lo);
+		goto done;
+	}
+
+	rq_for_each_segment(bvec, rq, iter) {
+		void *kaddr = kmap_local_page(bvec.bv_page) + bvec.bv_offset;
+
+		if (rq_data_dir(rq) == WRITE)
+			ret = lo->fmt_ops->write(lo, kaddr, bvec.bv_len, pos);
+		else
+			ret = lo->fmt_ops->read(lo, kaddr, bvec.bv_len, pos);
+
+		kunmap_local(kaddr);
+		if (ret)
+			break;
+		pos += bvec.bv_len;
+	}
+
+done:
+	blk_mq_end_request(rq, ret ? errno_to_blk_status(ret) : BLK_STS_OK);
+}
+
+static blk_status_t vdloop_queue_rq(struct blk_mq_hw_ctx *hctx,
+				    const struct blk_mq_queue_data *bd)
+{
+	struct request *rq = bd->rq;
+	struct vdloop_device *lo = rq->q->queuedata;
+	struct vdloop_cmd *cmd = blk_mq_rq_to_pdu(rq);
+
+	blk_mq_start_request(rq);
+	if (!lo->backing_file || !lo->fmt_ops) {
+		blk_mq_end_request(rq, BLK_STS_IOERR);
+		return BLK_STS_OK;
+	}
+	cmd->rq = rq;
+	INIT_WORK(&cmd->work, vdloop_handle_rq);
+	queue_work(lo->wq, &cmd->work);
+	return BLK_STS_OK;
+}
+
+static const struct blk_mq_ops vdloop_mq_ops = {
+	.queue_rq = vdloop_queue_rq,
+};
+
+static struct vdloop_device *vdloop_dev0;
+
+static int __init vdloop_init(void)
+{
+	struct vdloop_device *lo;
+	int ret;
+
+	vdloop_major = register_blkdev(0, VDLOOP_NAME);
+	if (vdloop_major < 0)
+		return vdloop_major;
+
+	lo = kzalloc(sizeof(*lo), GFP_KERNEL);
+	if (!lo) {
+		ret = -ENOMEM;
+		goto err_unreg;
+	}
+	mutex_init(&lo->lock);
+	lo->wq = alloc_workqueue(VDLOOP_NAME, WQ_MEM_RECLAIM, 0);
+	if (!lo->wq) {
+		ret = -ENOMEM;
+		goto err_free;
+	}
+
+	lo->tag_set.ops = &vdloop_mq_ops;
+	lo->tag_set.nr_hw_queues = 1;
+	lo->tag_set.queue_depth = 64;
+	lo->tag_set.cmd_size = sizeof(struct vdloop_cmd);
+	ret = blk_mq_alloc_tag_set(&lo->tag_set);
+	if (ret)
+		goto err_wq;
+
+	lo->disk = blk_mq_alloc_disk(&lo->tag_set, NULL, lo);
+	if (IS_ERR(lo->disk)) {
+		ret = PTR_ERR(lo->disk);
+		goto err_tag;
+	}
+
+	lo->disk->major = vdloop_major;
+	lo->disk->first_minor = 0;
+	lo->disk->minors = 1;
+	lo->disk->fops = &vdloop_fops;
+	lo->disk->private_data = lo;
+	snprintf(lo->disk->disk_name, DISK_NAME_LEN, "vdloop0");
+	set_capacity(lo->disk, 0);
+
+	ret = add_disk(lo->disk);
+	if (ret)
+		goto err_disk;
+
+	vdloop_dev0 = lo;
+	pr_info("vdloop: registered major %d (/dev/vdloop0)\n", vdloop_major);
+	return 0;
+
+err_disk:
+	put_disk(lo->disk);
+err_tag:
+	blk_mq_free_tag_set(&lo->tag_set);
+err_wq:
+	destroy_workqueue(lo->wq);
+err_free:
+	kfree(lo);
+err_unreg:
+	unregister_blkdev(vdloop_major, VDLOOP_NAME);
+	return ret;
+}
+
+static void __exit vdloop_exit(void)
+{
+	if (vdloop_dev0) {
+		del_gendisk(vdloop_dev0->disk);
+		put_disk(vdloop_dev0->disk);
+		blk_mq_free_tag_set(&vdloop_dev0->tag_set);
+		destroy_workqueue(vdloop_dev0->wq);
+		kfree(vdloop_dev0);
+	}
+	unregister_blkdev(vdloop_major, VDLOOP_NAME);
+	pr_info("vdloop: unloaded\n");
+}
+
+module_init(vdloop_init);
+module_exit(vdloop_exit);
+
+MODULE_LICENSE("GPL");
+MODULE_AUTHOR("vdloop contributors");
+MODULE_DESCRIPTION("Virtual Disk Loop Block Device Driver");
