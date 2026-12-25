@@ -359,8 +359,6 @@ static int vdloop_clr_fd(struct vdloop_device *lo)
 	flush_workqueue(lo->wq);
 
 	mutex_lock(&lo->lock);
-	if (lo->fmt_ops && lo->fmt_ops->flush)
-		lo->fmt_ops->flush(lo);
 	vfs_fsync(filp, 0);
 	if (lo->fmt_ops && lo->fmt_ops->close)
 		lo->fmt_ops->close(lo);
@@ -421,8 +419,16 @@ static void vdloop_handle_rq(struct work_struct *work)
 	loff_t pos = (loff_t)blk_rq_pos(rq) << 9;
 	int ret = 0;
 
+	mutex_lock(&lo->lock);
+	if (!lo->backing_file || !lo->fmt_ops) {
+		mutex_unlock(&lo->lock);
+		ret = -EIO;
+		goto done;
+	}
+
 	if ((lo->cfg.flags & 1) &&
 	    (rq_data_dir(rq) == WRITE || req_op(rq) == REQ_OP_DISCARD)) {
+		mutex_unlock(&lo->lock);
 		ret = -EROFS;
 		goto done;
 	}
@@ -430,12 +436,14 @@ static void vdloop_handle_rq(struct work_struct *work)
 	if (req_op(rq) == REQ_OP_FLUSH) {
 		if (lo->fmt_ops && lo->fmt_ops->flush)
 			ret = lo->fmt_ops->flush(lo);
+		mutex_unlock(&lo->lock);
 		goto done;
 	}
 
 	if (req_op(rq) == REQ_OP_DISCARD) {
 		if (lo->fmt_ops && lo->fmt_ops->discard)
 			ret = lo->fmt_ops->discard(lo, blk_rq_bytes(rq), pos);
+		mutex_unlock(&lo->lock);
 		goto done;
 	}
 
@@ -452,6 +460,7 @@ static void vdloop_handle_rq(struct work_struct *work)
 			break;
 		pos += bvec.bv_len;
 	}
+	mutex_unlock(&lo->lock);
 
 done:
 	blk_mq_end_request(rq, ret ? errno_to_blk_status(ret) : BLK_STS_OK);

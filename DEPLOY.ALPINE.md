@@ -2,6 +2,8 @@
 
 Assumes `/dev/vdloop0` is already partitioned and formatted (`p1` = EFI/FAT32, `p2` = ext4) as described in [README.md](README.md).
 
+## 1. Host Preparation Script
+
 ```bash
 #!/usr/bin/env bash
 set -euo pipefail
@@ -25,42 +27,55 @@ mount --bind /dev  "$MNT/dev"
 mount --bind /proc "$MNT/proc"
 mount --bind /sys  "$MNT/sys"
 
-ROOT_PARTUUID=$(blkid -s PARTUUID -o value "${DEV}p2")
-EFI_PARTUUID=$(blkid -s PARTUUID -o value "${DEV}p1")
+chroot "$MNT" /bin/true
+```
 
-cat > "$MNT/etc/fstab" <<EOF
-PARTUUID=${ROOT_PARTUUID}  /          ext4  defaults,discard  0 1
-PARTUUID=${EFI_PARTUUID}   /boot/efi  vfat  defaults          0 2
-EOF
+## 2. Chroot Setup Script (`chroot /mnt/vdloop_alpine /bin/sh`)
 
-chroot "$MNT" /bin/sh -eux <<'EOF'
+Run inside `chroot /mnt/vdloop_alpine /bin/sh`:
+
+```sh
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+set -eux
+
 apk update
 apk add --no-cache alpine-base linux-virt grub grub-efi efibootmgr e2fsprogs
+
+ROOT_UUID=$(blkid /dev/vdloop0p2 | sed -n 's/.*UUID="\([^"]*\)".*/\1/p')
+EFI_UUID=$(blkid /dev/vdloop0p1 | sed -n 's/.*UUID="\([^"]*\)".*/\1/p')
+
+cat > /etc/fstab <<EOF
+UUID=${ROOT_UUID}  /          ext4  defaults,discard  0 1
+UUID=${EFI_UUID}   /boot/efi  vfat  defaults          0 2
 EOF
 
-cat > "$MNT/boot/grub/grub.cfg" <<EOF
+cat > /boot/grub/grub.cfg <<EOF
 set timeout=1
 set default=0
 
 menuentry "Alpine Linux (linux-virt)" {
     search --no-floppy --set=root --file /boot/vmlinuz-virt
-    linux /boot/vmlinuz-virt root=PARTUUID=${ROOT_PARTUUID} rootfstype=ext4 rw quiet
+    linux /boot/vmlinuz-virt root=UUID=${ROOT_UUID} rootfstype=ext4 rw quiet
     initrd /boot/initramfs-virt
 }
 EOF
 
-chroot "$MNT" /bin/sh -eux <<'EOF'
-export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 mkdir -p /boot/efi/EFI/BOOT
 grub-mkstandalone -O x86_64-efi -o /boot/efi/EFI/BOOT/BOOTX64.EFI \
   "boot/grub/grub.cfg=/boot/grub/grub.cfg"
+
 rc-update add devfs sysinit
 rc-update add mdev sysinit
 rc-update add hwdrivers sysinit
 rc-update add networking boot
 rc-update add local default
-EOF
+```
 
-umount -R "$MNT"
+## 3. Host Cleanup
+
+After exiting `chroot`:
+
+```bash
+umount -R /mnt/vdloop_alpine
+./vdlosetup -d /dev/vdloop0
 ```
