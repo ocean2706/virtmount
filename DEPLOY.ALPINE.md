@@ -1,6 +1,17 @@
 # Deploying Alpine Linux (Minimal + `linux-virt`) to `/dev/vdloop0`
 
-Assumes `/dev/vdloop0` is already partitioned and formatted (`p1` = EFI/FAT32, `p2` = ext4) as described in [README.md](README.md).
+## 0. Create, Partition, and Format `test.vdi`
+
+```bash
+qemu-img create -f vdi test.vdi 1G
+./vdlosetup -v -P /dev/vdloop0 test.vdi
+sgdisk -Z /dev/vdloop0
+sgdisk -n 1:0:+100M -t 1:ef00 -c 1:"EFI" /dev/vdloop0
+sgdisk -n 2:0:0     -t 2:8300 -c 2:"Linux" /dev/vdloop0
+partprobe /dev/vdloop0
+mkfs.vfat -F 32 -n ALPEFI /dev/vdloop0p1
+mkfs.ext4 -F /dev/vdloop0p2
+```
 
 ## 1. Host Preparation Script
 
@@ -43,13 +54,17 @@ apk add --no-cache alpine-base linux-virt grub grub-efi efibootmgr e2fsprogs
 
 ROOT_UUID=$(blkid /dev/vdloop0p2 | sed -n 's/.*UUID="\([^"]*\)".*/\1/p')
 EFI_UUID=$(blkid /dev/vdloop0p1 | sed -n 's/.*UUID="\([^"]*\)".*/\1/p')
+echo $ROOT_UUID
+echo $EFI_UUID
 
 cat > /etc/fstab <<EOF
 UUID=${ROOT_UUID}  /          ext4  defaults,discard  0 1
 UUID=${EFI_UUID}   /boot/efi  vfat  defaults          0 2
 EOF
-
+cat /etc/fstab
 cat > /boot/grub/grub.cfg <<EOF
+insmod part_gpt
+insmod ext2
 set timeout=1
 set default=0
 
@@ -59,7 +74,7 @@ menuentry "Alpine Linux (linux-virt)" {
     initrd /boot/initramfs-virt
 }
 EOF
-
+cat  /boot/grub/grub.cfg
 mkdir -p /boot/efi/EFI/BOOT
 grub-mkstandalone -O x86_64-efi -o /boot/efi/EFI/BOOT/BOOTX64.EFI \
   "boot/grub/grub.cfg=/boot/grub/grub.cfg"
@@ -78,4 +93,10 @@ After exiting `chroot`:
 ```bash
 umount -R /mnt/vdloop_alpine
 ./vdlosetup -d /dev/vdloop0
+
+# Verify kernel released everything from vdloop0
+./vdlosetup -a               # should list nothing for vdloop0
+mount | grep vdloop          # should return nothing
+lsmod | grep vdloop          # 3rd column (refcount) should be 0
+fuser -v /dev/vdloop0*       # should return nothing
 ```

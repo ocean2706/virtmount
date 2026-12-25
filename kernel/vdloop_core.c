@@ -279,6 +279,9 @@ static const struct vdloop_fmt_ops vdi_fmt_ops = {
 
 static int vdloop_major;
 
+extern const struct vdloop_fmt_ops vhdx_fmt_ops;
+extern const struct vdloop_fmt_ops vmdk_fmt_ops;
+
 static int vdloop_validate_file(struct file *file)
 {
 	struct inode *inode = file_inode(file);
@@ -311,7 +314,12 @@ static int vdloop_set_fd(struct vdloop_device *lo, struct vdloop_config __user *
 	if (check_add_overflow(cfg.offset, cfg.size_limit, &end))
 		return -EOVERFLOW;
 
-	ops = (cfg.format == VDLOOP_FMT_VDI) ? &vdi_fmt_ops : &raw_fmt_ops;
+	switch (cfg.format) {
+	case VDLOOP_FMT_VDI:  ops = &vdi_fmt_ops; break;
+	case VDLOOP_FMT_VMDK: ops = &vmdk_fmt_ops; break;
+	case VDLOOP_FMT_VHDX: ops = &vhdx_fmt_ops; break;
+	default:              ops = &raw_fmt_ops; break;
+	}
 	file = fget(cfg.fd);
 	if (!file)
 		return -EBADF;
