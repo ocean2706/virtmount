@@ -43,6 +43,16 @@ struct vdloop_device {
 	struct workqueue_struct *wq;
 };
 
+void *vdloop_get_priv(struct vdloop_device *lo)
+{
+	return lo->fmt_priv;
+}
+
+void vdloop_set_priv(struct vdloop_device *lo, void *priv)
+{
+	lo->fmt_priv = priv;
+}
+
 static int raw_open(struct vdloop_device *lo, struct file *file, u64 *virtual_size)
 {
 	*virtual_size = i_size_read(file_inode(file));

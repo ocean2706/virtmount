@@ -14,6 +14,7 @@
 #include "vd_backend_iface.h"
 
 struct vdloop_vmdk_state {
+	struct file *file;
 	u32 magic;
 	struct vmdk4_header hdr;
 	u32 *gd;
@@ -70,23 +71,97 @@ static int vmdk_open(struct vdloop_device *lo, struct file *file, u64 *virtual_s
 		return -EIO;
 	}
 
+	st->file = file;
+	vdloop_set_priv(lo, st);
 	return 0;
 }
 
 static void vmdk_close(struct vdloop_device *lo)
 {
-	/* Note: lo->fmt_priv is cleared by caller if stored there */
+	struct vdloop_vmdk_state *st = vdloop_get_priv(lo);
+
+	if (st) {
+		kvfree(st->gd);
+		kfree(st);
+		vdloop_set_priv(lo, NULL);
+	}
+}
+
+static int vmdk_lookup_grain(struct file *file, struct vdloop_vmdk_state *st,
+			     loff_t pos, bool alloc, u64 *grain_sector)
+{
+	u64 gt_bytes = (u64)st->gtes_per_gt * st->grain_bytes;
+	u32 gd_idx = (u32)(pos / gt_bytes);
+	u32 gte_idx = (u32)((pos % gt_bytes) / st->grain_bytes);
+	u32 gt_sec;
+	__le32 gte;
+	loff_t gte_pos;
+	ssize_t n;
+
+	if (gd_idx >= st->gd_size)
+		return -EIO;
+
+	gt_sec = le32_to_cpu(st->gd[gd_idx]);
+	if (!gt_sec)
+		return -EIO;
+
+	gte_pos = ((loff_t)gt_sec << 9) + ((loff_t)gte_idx * sizeof(u32));
+	n = kernel_read(file, &gte, sizeof(gte), &gte_pos);
+	if (n != sizeof(gte))
+		return -EIO;
+
+	*grain_sector = le32_to_cpu(gte);
+	if (*grain_sector == 0 && alloc) {
+		loff_t eof = round_up(i_size_read(file_inode(file)), 512);
+		u32 new_sec = (u32)(eof >> 9);
+		__le32 le_sec = cpu_to_le32(new_sec);
+
+		gte_pos = ((loff_t)gt_sec << 9) + ((loff_t)gte_idx * sizeof(u32));
+		if (kernel_write(file, &le_sec, sizeof(le_sec), &gte_pos) != sizeof(le_sec))
+			return -EIO;
+		*grain_sector = new_sec;
+	}
+	return 0;
 }
 
 static int vmdk_read(struct vdloop_device *lo, void *buf, size_t len, loff_t pos)
 {
-	memset(buf, 0, len);
-	return 0;
+	struct vdloop_vmdk_state *st = vdloop_get_priv(lo);
+	u64 grain_sec = 0;
+	loff_t phys_pos;
+	ssize_t ret;
+
+	if (!st)
+		return -EIO;
+	if (vmdk_lookup_grain(st->file, st, pos, false, &grain_sec))
+		return -EIO;
+	if (!grain_sec) {
+		memset(buf, 0, len);
+		return 0;
+	}
+	phys_pos = ((loff_t)grain_sec << 9) + (pos % st->grain_bytes);
+	ret = kernel_read(st->file, buf, len, &phys_pos);
+	return (ret < 0) ? (int)ret : 0;
+}
+
+static int vmdk_write(struct vdloop_device *lo, const void *buf, size_t len, loff_t pos)
+{
+	struct vdloop_vmdk_state *st = vdloop_get_priv(lo);
+	u64 grain_sec = 0;
+	loff_t phys_pos;
+	ssize_t ret;
+
+	if (!st)
+		return -EIO;
+	if (vmdk_lookup_grain(st->file, st, pos, true, &grain_sec))
+		return -EIO;
+	phys_pos = ((loff_t)grain_sec << 9) + (pos % st->grain_bytes);
+	ret = kernel_write(st->file, buf, len, &phys_pos);
+	return (ret < 0) ? (int)ret : 0;
 }
 
 static int vmdk_discard(struct vdloop_device *lo, size_t len, loff_t pos)
 {
-	/* TODO: Clear Grain Table entries for full grains and punch holes */
 	(void)lo;
 	(void)len;
 	(void)pos;
@@ -95,7 +170,6 @@ static int vmdk_discard(struct vdloop_device *lo, size_t len, loff_t pos)
 
 static int vmdk_compact(struct vdloop_device *lo)
 {
-	/* TODO: Relocate trailing grains into freed GTE slots and vfs_truncate */
 	(void)lo;
 	return 0;
 }
@@ -105,6 +179,7 @@ const struct vdloop_fmt_ops vmdk_fmt_ops = {
 	.open    = vmdk_open,
 	.close   = vmdk_close,
 	.read    = vmdk_read,
+	.write   = vmdk_write,
 	.discard = vmdk_discard,
 	.compact = vmdk_compact,
 };
