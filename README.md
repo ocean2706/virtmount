@@ -2,6 +2,11 @@
 
 A `/dev/loop`-like Linux kernel block driver (`vdloop`) and userland control tool (`vdlosetup`) for mounting and managing virtual disk images (`.vdi`, `.qcow2`, `.vmdk`, `.vhdx`/`.vpc`) as block devices.
 
+## Capabilities & Goals
+- **Thin, Non-Sparse Storage:** `.vdi` images behave as compact, non-sparse files on the host (safe for `cp` and `tar` without `--sparse`).
+- **Online In-Place Compaction:** `discard`/`fstrim` marks freed blocks as `VDI_DISCARDED`, and `vdlosetup -C` (`VDLOOP_COMPACT`) relocates trailing blocks and truncates the file in-place with zero extra disk space.
+- **Native `.vd` Boot (like Windows VHDX):** Including `vdloop.ko` and `vdlosetup` in an initramfs (`dracut` / `mkinitfs`) allows attaching a `.vdi` at boot and mounting `/` directly from `/dev/vdloop0p2`.
+
 ## Structure
 - `include/vdloop_uapi.h` — Versioned user/kernel UAPI (`ioctl`s and structs) designed for forward compatibility.
 - `kernel/` — Out-of-tree Linux kernel module (`vdloop.ko`).
