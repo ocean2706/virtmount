@@ -25,16 +25,36 @@ mount --bind /dev  "$MNT/dev"
 mount --bind /proc "$MNT/proc"
 mount --bind /sys  "$MNT/sys"
 
-cat > "$MNT/etc/fstab" <<'EOF'
-/dev/vda2  /          ext4  defaults,discard  0 1
-/dev/vda1  /boot/efi  vfat  defaults          0 2
+ROOT_PARTUUID=$(blkid -s PARTUUID -o value "${DEV}p2")
+EFI_PARTUUID=$(blkid -s PARTUUID -o value "${DEV}p1")
+
+cat > "$MNT/etc/fstab" <<EOF
+PARTUUID=${ROOT_PARTUUID}  /          ext4  defaults,discard  0 1
+PARTUUID=${EFI_PARTUUID}   /boot/efi  vfat  defaults          0 2
 EOF
 
 chroot "$MNT" /bin/sh -eux <<'EOF'
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 apk update
 apk add --no-cache alpine-base linux-virt grub grub-efi efibootmgr e2fsprogs
-grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=alpine --removable --no-nvram
-grub-mkconfig -o /boot/grub/grub.cfg
+EOF
+
+cat > "$MNT/boot/grub/grub.cfg" <<EOF
+set timeout=1
+set default=0
+
+menuentry "Alpine Linux (linux-virt)" {
+    search --no-floppy --set=root --file /boot/vmlinuz-virt
+    linux /boot/vmlinuz-virt root=PARTUUID=${ROOT_PARTUUID} rootfstype=ext4 rw quiet
+    initrd /boot/initramfs-virt
+}
+EOF
+
+chroot "$MNT" /bin/sh -eux <<'EOF'
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+mkdir -p /boot/efi/EFI/BOOT
+grub-mkstandalone -O x86_64-efi -o /boot/efi/EFI/BOOT/BOOTX64.EFI \
+  "boot/grub/grub.cfg=/boot/grub/grub.cfg"
 rc-update add devfs sysinit
 rc-update add mdev sysinit
 rc-update add hwdrivers sysinit
