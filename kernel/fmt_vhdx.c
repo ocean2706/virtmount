@@ -65,9 +65,27 @@ static int vhdx_read(struct vdloop_device *lo, void *buf, size_t len, loff_t pos
 	return 0;
 }
 
+static int vhdx_discard(struct vdloop_device *lo, size_t len, loff_t pos)
+{
+	/* TODO: Clear BAT entries for full blocks and punch holes */
+	(void)lo;
+	(void)len;
+	(void)pos;
+	return 0;
+}
+
+static int vhdx_compact(struct vdloop_device *lo)
+{
+	/* TODO: Relocate trailing BAT payload blocks into freed slots and vfs_truncate */
+	(void)lo;
+	return 0;
+}
+
 const struct vdloop_fmt_ops vhdx_fmt_ops = {
-	.name  = "vhdx",
-	.open  = vhdx_open,
-	.close = vhdx_close,
-	.read  = vhdx_read,
+	.name    = "vhdx",
+	.open    = vhdx_open,
+	.close   = vhdx_close,
+	.read    = vhdx_read,
+	.discard = vhdx_discard,
+	.compact = vhdx_compact,
 };

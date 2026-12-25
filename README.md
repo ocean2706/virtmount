@@ -37,6 +37,7 @@ A `/dev/loop`-like Linux kernel block driver (`vdloop`) and userland control too
    # Expected: 1073741824
 
    sudo ./tools/vdlosetup -a
+   sudo ./tools/vdlosetup -C /dev/vdloop0   # online in-place compaction
    sudo ./tools/vdlosetup -d /dev/vdloop0
    ```
 

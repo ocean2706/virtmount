@@ -84,9 +84,27 @@ static int vmdk_read(struct vdloop_device *lo, void *buf, size_t len, loff_t pos
 	return 0;
 }
 
+static int vmdk_discard(struct vdloop_device *lo, size_t len, loff_t pos)
+{
+	/* TODO: Clear Grain Table entries for full grains and punch holes */
+	(void)lo;
+	(void)len;
+	(void)pos;
+	return 0;
+}
+
+static int vmdk_compact(struct vdloop_device *lo)
+{
+	/* TODO: Relocate trailing grains into freed GTE slots and vfs_truncate */
+	(void)lo;
+	return 0;
+}
+
 const struct vdloop_fmt_ops vmdk_fmt_ops = {
-	.name  = "vmdk",
-	.open  = vmdk_open,
-	.close = vmdk_close,
-	.read  = vmdk_read,
+	.name    = "vmdk",
+	.open    = vmdk_open,
+	.close   = vmdk_close,
+	.read    = vmdk_read,
+	.discard = vmdk_discard,
+	.compact = vmdk_compact,
 };

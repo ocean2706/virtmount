@@ -183,13 +183,92 @@ static int vdi_write(struct vdloop_device *lo, const void *buf, size_t len, loff
 	return (ret < 0) ? (int)ret : 0;
 }
 
+static int vdi_discard(struct vdloop_device *lo, size_t len, loff_t pos)
+{
+	struct vdloop_vdi_state *st = lo->fmt_priv;
+	loff_t end = pos + (loff_t)len;
+	loff_t cur = round_up(pos, st->block_size);
+
+	while (cur + st->block_size <= end) {
+		u32 blk_idx = (u32)(cur / st->block_size);
+		if (blk_idx < st->blocks_in_image &&
+		    VDI_IS_ALLOCATED(le32_to_cpu(st->bmap[blk_idx]))) {
+			__le32 le_disc = cpu_to_le32(VDI_DISCARDED);
+			loff_t bmap_pos = le32_to_cpu(st->hdr.offset_bmap) +
+					  ((loff_t)blk_idx * sizeof(u32));
+			st->bmap[blk_idx] = le_disc;
+			kernel_write(lo->backing_file, &le_disc, sizeof(le_disc), &bmap_pos);
+		}
+		cur += st->block_size;
+	}
+	return 0;
+}
+
+static int vdi_compact(struct vdloop_device *lo)
+{
+	struct vdloop_vdi_state *st = lo->fmt_priv;
+	u32 alloc = le32_to_cpu(st->hdr.blocks_allocated);
+	u32 i;
+	void *buf;
+	int ret = 0;
+
+	if (!alloc)
+		return 0;
+
+	buf = kvmalloc(st->block_size, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+
+	for (i = 0; i < st->blocks_in_image && alloc > 0; i++) {
+		u32 phys = le32_to_cpu(st->bmap[i]);
+		u32 last_phys = alloc - 1;
+		u32 j;
+		loff_t src_pos, dst_pos, bmap_pos;
+
+		if (VDI_IS_ALLOCATED(phys))
+			continue;
+
+		/* Find logical block pointing to last_phys */
+		for (j = 0; j < st->blocks_in_image; j++) {
+			if (le32_to_cpu(st->bmap[j]) == last_phys)
+				break;
+		}
+		if (j == st->blocks_in_image || last_phys <= i)
+			break;
+
+		src_pos = st->offset_data + ((loff_t)last_phys * st->block_size);
+		dst_pos = st->offset_data + ((loff_t)i * st->block_size);
+		if (kernel_read(lo->backing_file, buf, st->block_size, &src_pos) != st->block_size ||
+		    kernel_write(lo->backing_file, buf, st->block_size, &dst_pos) != st->block_size) {
+			ret = -EIO;
+			break;
+		}
+
+		st->bmap[j] = cpu_to_le32(i);
+		bmap_pos = le32_to_cpu(st->hdr.offset_bmap) + ((loff_t)j * sizeof(u32));
+		kernel_write(lo->backing_file, &st->bmap[j], sizeof(u32), &bmap_pos);
+		alloc--;
+	}
+
+	kvfree(buf);
+	st->hdr.blocks_allocated = cpu_to_le32(alloc);
+	{
+		loff_t hdr_pos = offsetof(struct vdi_header, blocks_allocated);
+		kernel_write(lo->backing_file, &st->hdr.blocks_allocated, sizeof(u32), &hdr_pos);
+	}
+	vfs_truncate(&lo->backing_file->f_path, st->offset_data + ((loff_t)alloc * st->block_size));
+	return ret;
+}
+
 static const struct vdloop_fmt_ops vdi_fmt_ops = {
-	.name  = "vdi",
-	.open  = vdi_open,
-	.close = vdi_close,
-	.read  = vdi_read,
-	.write = vdi_write,
-	.flush = raw_flush,
+	.name    = "vdi",
+	.open    = vdi_open,
+	.close   = vdi_close,
+	.read    = vdi_read,
+	.write   = vdi_write,
+	.flush   = raw_flush,
+	.discard = vdi_discard,
+	.compact = vdi_compact,
 };
 
 static int vdloop_major;
@@ -268,6 +347,14 @@ static int vdloop_ioctl(struct block_device *bdev, blk_mode_t mode,
 		if (copy_to_user((void __user *)arg, &lo->cfg, sizeof(lo->cfg)))
 			return -EFAULT;
 		return 0;
+	case VDLOOP_COMPACT: {
+		int ret = -EOPNOTSUPP;
+		mutex_lock(&lo->lock);
+		if (lo->backing_file && lo->fmt_ops && lo->fmt_ops->compact)
+			ret = lo->fmt_ops->compact(lo);
+		mutex_unlock(&lo->lock);
+		return ret;
+	}
 	default:
 		return -ENOTTY;
 	}
@@ -296,6 +383,12 @@ static void vdloop_handle_rq(struct work_struct *work)
 	if (req_op(rq) == REQ_OP_FLUSH) {
 		if (lo->fmt_ops && lo->fmt_ops->flush)
 			ret = lo->fmt_ops->flush(lo);
+		goto done;
+	}
+
+	if (req_op(rq) == REQ_OP_DISCARD) {
+		if (lo->fmt_ops && lo->fmt_ops->discard)
+			ret = lo->fmt_ops->discard(lo, blk_rq_bytes(rq), pos);
 		goto done;
 	}
 

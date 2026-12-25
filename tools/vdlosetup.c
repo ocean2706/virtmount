@@ -13,7 +13,7 @@
 #include "vhdx_format.h"
 #include "vmdk_format.h"
 
-#define VDLOSETUP_VERSION "0.2.0"
+#define VDLOSETUP_VERSION "0.3.0"
 
 static enum vdloop_format detect_format(const char *path, const char *fmt_arg)
 {
@@ -49,6 +49,7 @@ static void usage(const char *prog)
 		"Options:\n"
 		"  -a, --all                  list all used devices\n"
 		"  -d, --detach <dev>         detach a vdloop device\n"
+		"  -C, --compact <dev>        compact a vdloop image in-place\n"
 		"  -f, --find                 find first unused device\n"
 		"  -s, --status <dev>         show device status\n"
 		"  -F, --format <fmt>         image format (raw|vdi|qcow2|vmdk|vhdx|vpc)\n"
@@ -65,7 +66,7 @@ static void usage(const char *prog)
 
 int main(int argc, char **argv)
 {
-	int detach = 0, status = 0, ro = 0, find = 0, all = 0, partscan = 0, verbose = 0;
+	int detach = 0, compact = 0, status = 0, ro = 0, find = 0, all = 0, partscan = 0, verbose = 0;
 	unsigned long long offset = 0, sizelimit = 0;
 	unsigned int sector_size = 512;
 	const char *fmt_arg = NULL;
@@ -73,6 +74,7 @@ int main(int argc, char **argv)
 	static struct option long_opts[] = {
 		{"all",         no_argument,       0, 'a'},
 		{"detach",      no_argument,       0, 'd'},
+		{"compact",     no_argument,       0, 'C'},
 		{"find",        no_argument,       0, 'f'},
 		{"status",      no_argument,       0, 's'},
 		{"format",      required_argument, 0, 'F'},
@@ -88,10 +90,11 @@ int main(int argc, char **argv)
 	};
 
 	int c;
-	while ((c = getopt_long(argc, argv, "adfsF:o:b:PrvhV", long_opts, NULL)) != -1) {
+	while ((c = getopt_long(argc, argv, "adCfsF:o:b:PrvhV", long_opts, NULL)) != -1) {
 		switch (c) {
 		case 'a': all = 1; break;
 		case 'd': detach = 1; break;
+		case 'C': compact = 1; break;
 		case 'f': find = 1; break;
 		case 's': status = 1; break;
 		case 'F': fmt_arg = optarg; break;
@@ -159,6 +162,18 @@ int main(int argc, char **argv)
 		}
 		if (verbose)
 			printf("Detached %s\n", dev_path);
+		close(dev_fd);
+		return 0;
+	}
+
+	if (compact) {
+		if (ioctl(dev_fd, VDLOOP_COMPACT) < 0) {
+			perror("VDLOOP_COMPACT");
+			close(dev_fd);
+			return 1;
+		}
+		if (verbose)
+			printf("Compacted %s\n", dev_path);
 		close(dev_fd);
 		return 0;
 	}
