@@ -162,15 +162,54 @@ static int vmdk_write(struct vdloop_device *lo, const void *buf, size_t len, lof
 
 static int vmdk_discard(struct vdloop_device *lo, size_t len, loff_t pos)
 {
-	(void)lo;
-	(void)len;
-	(void)pos;
+	struct vdloop_vmdk_state *st = vdloop_get_priv(lo);
+	loff_t end = pos + (loff_t)len;
+	loff_t cur;
+
+	if (!st || !st->grain_bytes)
+		return 0;
+
+	cur = round_up(pos, st->grain_bytes);
+	while (cur + st->grain_bytes <= end) {
+		u64 gt_bytes = (u64)st->gtes_per_gt * st->grain_bytes;
+		u32 gd_idx = (u32)(cur / gt_bytes);
+		u32 gte_idx = (u32)((cur % gt_bytes) / st->grain_bytes);
+		if (gd_idx < st->gd_size && st->gd[gd_idx]) {
+			u32 gt_sec = le32_to_cpu(st->gd[gd_idx]);
+			loff_t gte_pos = ((loff_t)gt_sec << 9) + ((loff_t)gte_idx * sizeof(u32));
+			__le32 zero = 0;
+			kernel_write(st->file, &zero, sizeof(zero), &gte_pos);
+		}
+		cur += st->grain_bytes;
+	}
 	return 0;
 }
 
 static int vmdk_compact(struct vdloop_device *lo)
 {
-	(void)lo;
+	struct vdloop_vmdk_state *st = vdloop_get_priv(lo);
+	u64 max_end = 0;
+	u32 gd_idx, gte_idx;
+
+	if (!st || !st->gd)
+		return 0;
+
+	for (gd_idx = 0; gd_idx < st->gd_size; gd_idx++) {
+		u32 gt_sec = le32_to_cpu(st->gd[gd_idx]);
+		if (!gt_sec)
+			continue;
+		for (gte_idx = 0; gte_idx < st->gtes_per_gt; gte_idx++) {
+			__le32 gte;
+			loff_t gte_pos = ((loff_t)gt_sec << 9) + ((loff_t)gte_idx * sizeof(u32));
+			if (kernel_read(st->file, &gte, sizeof(gte), &gte_pos) == sizeof(gte) && gte) {
+				u64 end = ((u64)le32_to_cpu(gte) << 9) + st->grain_bytes;
+				if (end > max_end)
+					max_end = end;
+			}
+		}
+	}
+	if (max_end > 0)
+		vfs_truncate(&st->file->f_path, max_end);
 	return 0;
 }
 

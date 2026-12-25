@@ -36,6 +36,31 @@ static const u8 VHDX_BAT_GUID[16] = {
 	0x9d, 0x64, 0x11, 0x5e, 0x9b, 0xfd, 0x4a, 0x08
 };
 
+static const u8 VHDX_META_GUID[16] = {
+	0x06, 0xa2, 0x7c, 0x8b, 0x90, 0x47, 0x9a, 0x4b,
+	0xb8, 0xfe, 0x57, 0x5f, 0x05, 0x0f, 0x88, 0x6e
+};
+
+static const u8 VHDX_VSIZE_GUID[16] = {
+	0x24, 0x42, 0xa5, 0x2f, 0x1b, 0xcd, 0x76, 0x48,
+	0xb2, 0x11, 0x5d, 0xbe, 0xd8, 0x3b, 0xf4, 0xb8
+};
+
+struct vhdx_meta_header {
+	__le64 signature;
+	__le16 reserved;
+	__le16 entry_count;
+	__le32 reserved2[5];
+} __attribute__((packed));
+
+struct vhdx_meta_entry {
+	u8     item_id[16];
+	__le32 offset;
+	__le32 length;
+	__le32 flags;
+	__le32 reserved;
+} __attribute__((packed));
+
 struct vdloop_vhdx_state {
 	struct file *file;
 	struct vhdx_file_identifier id;
@@ -79,6 +104,7 @@ static int vhdx_open(struct vdloop_device *lo, struct file *file, u64 *virtual_s
 		return -EINVAL;
 	}
 
+	u64 meta_offset = 0;
 	cnt = min_t(u32, le32_to_cpu(r_hdr.entry_count), 64U);
 	for (i = 0; i < cnt; i++) {
 		n = kernel_read(file, &r_ent, sizeof(r_ent), &pos);
@@ -87,6 +113,29 @@ static int vhdx_open(struct vdloop_device *lo, struct file *file, u64 *virtual_s
 		if (memcmp(r_ent.guid, VHDX_BAT_GUID, 16) == 0) {
 			st->bat_offset = le64_to_cpu(r_ent.file_offset);
 			st->bat_entries = le32_to_cpu(r_ent.length) / sizeof(u64);
+		} else if (memcmp(r_ent.guid, VHDX_META_GUID, 16) == 0) {
+			meta_offset = le64_to_cpu(r_ent.file_offset);
+		}
+	}
+
+	*virtual_size = i_size_read(file_inode(file));
+	if (meta_offset) {
+		struct vhdx_meta_header m_hdr;
+		struct vhdx_meta_entry m_ent;
+		loff_t mpos = meta_offset;
+		if (kernel_read(file, &m_hdr, sizeof(m_hdr), &mpos) == sizeof(m_hdr)) {
+			u16 mcnt = min_t(u16, le16_to_cpu(m_hdr.entry_count), 64U);
+			for (i = 0; i < mcnt; i++) {
+				if (kernel_read(file, &m_ent, sizeof(m_ent), &mpos) != sizeof(m_ent))
+					break;
+				if (memcmp(m_ent.item_id, VHDX_VSIZE_GUID, 16) == 0) {
+					__le64 vs;
+					loff_t vpos = meta_offset + le32_to_cpu(m_ent.offset);
+					if (kernel_read(file, &vs, sizeof(vs), &vpos) == sizeof(vs))
+						*virtual_size = le64_to_cpu(vs);
+					break;
+				}
+			}
 		}
 	}
 
@@ -107,7 +156,6 @@ static int vhdx_open(struct vdloop_device *lo, struct file *file, u64 *virtual_s
 	}
 
 	st->file = file;
-	*virtual_size = i_size_read(file_inode(file));
 	vdloop_set_priv(lo, st);
 	return 0;
 }
@@ -209,7 +257,23 @@ static int vhdx_discard(struct vdloop_device *lo, size_t len, loff_t pos)
 
 static int vhdx_compact(struct vdloop_device *lo)
 {
-	(void)lo;
+	struct vdloop_vhdx_state *st = vdloop_get_priv(lo);
+	u64 max_end = 0;
+	u32 i;
+
+	if (!st || !st->bat)
+		return 0;
+
+	for (i = 0; i < st->bat_entries; i++) {
+		u64 ent = le64_to_cpu(st->bat[i]);
+		if ((ent & VHDX_BAT_STATE_MASK) == VHDX_BAT_PAYLOAD_PRESENT) {
+			u64 end = (ent & VHDX_BAT_FILE_OFFSET_MASK) + st->block_size;
+			if (end > max_end)
+				max_end = end;
+		}
+	}
+	if (max_end > 0)
+		vfs_truncate(&st->file->f_path, max_end);
 	return 0;
 }
 

@@ -6,8 +6,8 @@
 - [ ] **Parent-chain reads:** Resolve unallocated blocks in differencing images by walking parent backing files.
 
 ## Format Backends
-- [ ] **VHDX (`fmt_vhdx.c`):** Implement Metadata-region `virtual_size` parsing and `vhdx_compact`.
-- [ ] **VMDK (`fmt_vmdk.c`):** Implement descriptor parsing, `vmdk_discard`, and `vmdk_compact`.
+- [x] **VHDX (`fmt_vhdx.c`):** Metadata-region `virtual_size` parsing, BAT read/write/discard, and `vhdx_compact`.
+- [x] **VMDK (`fmt_vmdk.c`):** Grain-table read/write, `vmdk_discard`, and `vmdk_compact`.
 - [ ] **QCOW2:** Add `fmt_qcow2.c` backend.
 
 ## Driver & Tooling

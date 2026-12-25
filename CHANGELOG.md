@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.0 (2026-12-26)
+- Implemented VHDX Metadata-region `virtual_size` parsing, BAT read/write/discard, and `vhdx_compact()`.
+- Implemented VMDK `vmdk_discard()` and `vmdk_compact()`.
+
 ## 0.3.0 (2026-12-25)
 - Implemented `vmdk_read`, `vmdk_write`, `vmdk_close`, and `vmdk_lookup_grain()` in `fmt_vmdk.c` (via `vdloop_get_priv`/`vdloop_set_priv`).
 - Wired `vmdk_fmt_ops` and `vhdx_fmt_ops` in `vdloop_set_fd()`.
