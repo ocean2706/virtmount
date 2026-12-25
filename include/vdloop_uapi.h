@@ -33,4 +33,8 @@ struct vdloop_config {
 #define VDLOOP_GET_STATUS   _IOR(VDLOOP_IOCTL_MAGIC, 0x02, struct vdloop_config)
 #define VDLOOP_COMPACT      _IO(VDLOOP_IOCTL_MAGIC, 0x03)
 
+#define VDLOOP_CTL_ADD      _IO(VDLOOP_IOCTL_MAGIC, 0x80)
+#define VDLOOP_CTL_REMOVE   _IO(VDLOOP_IOCTL_MAGIC, 0x81)
+#define VDLOOP_CTL_GET_FREE _IO(VDLOOP_IOCTL_MAGIC, 0x82)
+
 #endif /* _VDLOOP_UAPI_H */

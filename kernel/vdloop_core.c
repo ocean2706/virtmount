@@ -14,6 +14,8 @@
 #include <linux/slab.h>
 #include <linux/mm.h>
 #include <linux/workqueue.h>
+#include <linux/idr.h>
+#include <linux/miscdevice.h>
 
 #include "vdloop_uapi.h"
 #include "vdi_format.h"
@@ -432,58 +434,57 @@ static const struct blk_mq_ops vdloop_mq_ops = {
 	.queue_rq = vdloop_queue_rq,
 };
 
-static struct vdloop_device *vdloop_dev0;
+static DEFINE_IDR(vdloop_index_idr);
+static DEFINE_MUTEX(vdloop_ctl_mutex);
 
-static int __init vdloop_init(void)
+static int vdloop_add(int i)
 {
 	struct vdloop_device *lo;
-	int ret;
-
-	vdloop_major = register_blkdev(0, VDLOOP_NAME);
-	if (vdloop_major < 0)
-		return vdloop_major;
+	int err;
 
 	lo = kzalloc(sizeof(*lo), GFP_KERNEL);
-	if (!lo) {
-		ret = -ENOMEM;
-		goto err_unreg;
-	}
+	if (!lo)
+		return -ENOMEM;
+
 	mutex_init(&lo->lock);
+	err = idr_alloc(&vdloop_index_idr, lo, i >= 0 ? i : 0, i >= 0 ? i + 1 : 0, GFP_KERNEL);
+	if (err < 0)
+		goto err_free;
+	lo->number = err;
+
 	lo->wq = alloc_workqueue(VDLOOP_NAME, WQ_MEM_RECLAIM | WQ_UNBOUND, 0);
 	if (!lo->wq) {
-		ret = -ENOMEM;
-		goto err_free;
+		err = -ENOMEM;
+		goto err_idr;
 	}
 
 	lo->tag_set.ops = &vdloop_mq_ops;
 	lo->tag_set.nr_hw_queues = 1;
 	lo->tag_set.queue_depth = 64;
 	lo->tag_set.cmd_size = sizeof(struct vdloop_cmd);
-	ret = blk_mq_alloc_tag_set(&lo->tag_set);
-	if (ret)
+	err = blk_mq_alloc_tag_set(&lo->tag_set);
+	if (err)
 		goto err_wq;
 
 	lo->disk = blk_mq_alloc_disk(&lo->tag_set, NULL, lo);
 	if (IS_ERR(lo->disk)) {
-		ret = PTR_ERR(lo->disk);
+		err = PTR_ERR(lo->disk);
 		goto err_tag;
 	}
 
 	lo->disk->major = vdloop_major;
-	lo->disk->first_minor = 0;
+	lo->disk->first_minor = lo->number * 16;
 	lo->disk->minors = 16;
 	lo->disk->fops = &vdloop_fops;
 	lo->disk->private_data = lo;
-	snprintf(lo->disk->disk_name, DISK_NAME_LEN, "vdloop0");
+	snprintf(lo->disk->disk_name, DISK_NAME_LEN, "vdloop%d", lo->number);
 	set_capacity(lo->disk, 0);
 
-	ret = add_disk(lo->disk);
-	if (ret)
+	err = add_disk(lo->disk);
+	if (err)
 		goto err_disk;
 
-	vdloop_dev0 = lo;
-	pr_info("vdloop: registered major %d (/dev/vdloop0)\n", vdloop_major);
-	return 0;
+	return lo->number;
 
 err_disk:
 	put_disk(lo->disk);
@@ -491,22 +492,107 @@ err_tag:
 	blk_mq_free_tag_set(&lo->tag_set);
 err_wq:
 	destroy_workqueue(lo->wq);
+err_idr:
+	idr_remove(&vdloop_index_idr, lo->number);
 err_free:
 	kfree(lo);
-err_unreg:
-	unregister_blkdev(vdloop_major, VDLOOP_NAME);
+	return err;
+}
+
+static void vdloop_remove(struct vdloop_device *lo)
+{
+	del_gendisk(lo->disk);
+	put_disk(lo->disk);
+	blk_mq_free_tag_set(&lo->tag_set);
+	destroy_workqueue(lo->wq);
+	idr_remove(&vdloop_index_idr, lo->number);
+	kfree(lo);
+}
+
+static long vdloop_control_ioctl(struct file *file, unsigned int cmd, unsigned long parm)
+{
+	struct vdloop_device *lo;
+	int id, ret = -ENOSYS;
+
+	mutex_lock(&vdloop_ctl_mutex);
+	switch (cmd) {
+	case VDLOOP_CTL_ADD:
+		ret = vdloop_add((int)parm);
+		break;
+	case VDLOOP_CTL_REMOVE:
+		lo = idr_find(&vdloop_index_idr, (int)parm);
+		if (!lo) {
+			ret = -ENODEV;
+		} else if (lo->backing_file) {
+			ret = -EBUSY;
+		} else {
+			vdloop_remove(lo);
+			ret = 0;
+		}
+		break;
+	case VDLOOP_CTL_GET_FREE:
+		idr_for_each_entry(&vdloop_index_idr, lo, id) {
+			if (!lo->backing_file) {
+				ret = id;
+				goto out;
+			}
+		}
+		ret = vdloop_add(-1);
+		break;
+	default:
+		ret = -ENOTTY;
+	}
+out:
+	mutex_unlock(&vdloop_ctl_mutex);
 	return ret;
+}
+
+static const struct file_operations vdloop_ctl_fops = {
+	.owner          = THIS_MODULE,
+	.unlocked_ioctl = vdloop_control_ioctl,
+};
+
+static struct miscdevice vdloop_misc = {
+	.minor = MISC_DYNAMIC_MINOR,
+	.name  = "vdloop-control",
+	.fops  = &vdloop_ctl_fops,
+};
+
+static int __init vdloop_init(void)
+{
+	int ret;
+
+	vdloop_major = register_blkdev(0, VDLOOP_NAME);
+	if (vdloop_major < 0)
+		return vdloop_major;
+
+	ret = misc_register(&vdloop_misc);
+	if (ret) {
+		unregister_blkdev(vdloop_major, VDLOOP_NAME);
+		return ret;
+	}
+
+	mutex_lock(&vdloop_ctl_mutex);
+	vdloop_add(0);
+	mutex_unlock(&vdloop_ctl_mutex);
+
+	pr_info("vdloop: registered major %d (/dev/vdloop-control)\n", vdloop_major);
+	return 0;
+}
+
+static int vdloop_exit_cb(int id, void *ptr, void *data)
+{
+	vdloop_remove((struct vdloop_device *)ptr);
+	return 0;
 }
 
 static void __exit vdloop_exit(void)
 {
-	if (vdloop_dev0) {
-		del_gendisk(vdloop_dev0->disk);
-		put_disk(vdloop_dev0->disk);
-		blk_mq_free_tag_set(&vdloop_dev0->tag_set);
-		destroy_workqueue(vdloop_dev0->wq);
-		kfree(vdloop_dev0);
-	}
+	misc_deregister(&vdloop_misc);
+	mutex_lock(&vdloop_ctl_mutex);
+	idr_for_each(&vdloop_index_idr, vdloop_exit_cb, NULL);
+	idr_destroy(&vdloop_index_idr);
+	mutex_unlock(&vdloop_ctl_mutex);
 	unregister_blkdev(vdloop_major, VDLOOP_NAME);
 	pr_info("vdloop: unloaded\n");
 }

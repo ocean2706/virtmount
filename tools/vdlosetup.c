@@ -110,7 +110,23 @@ int main(int argc, char **argv)
 		}
 	}
 
-	if (all || find) {
+	if (find) {
+		int ctl_fd = open("/dev/vdloop-control", O_RDWR);
+		if (ctl_fd < 0) {
+			perror("open /dev/vdloop-control");
+			return 1;
+		}
+		int idx = ioctl(ctl_fd, VDLOOP_CTL_GET_FREE);
+		close(ctl_fd);
+		if (idx < 0) {
+			perror("VDLOOP_CTL_GET_FREE");
+			return 1;
+		}
+		printf("/dev/vdloop%d\n", idx);
+		return 0;
+	}
+
+	if (all) {
 		char path[32];
 		for (int i = 0; i < 16; i++) {
 			snprintf(path, sizeof(path), "/dev/vdloop%d", i);
