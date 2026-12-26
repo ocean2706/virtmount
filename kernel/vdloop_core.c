@@ -309,6 +309,9 @@ static int vdloop_validate_file(struct file *file)
 	return 0;
 }
 
+static struct idr vdloop_index_idr;
+static struct mutex vdloop_ctl_mutex;
+
 static int vdloop_set_fd(struct vdloop_device *lo, struct vdloop_config __user *arg)
 {
 	struct vdloop_config cfg;
@@ -338,6 +341,26 @@ static int vdloop_set_fd(struct vdloop_device *lo, struct vdloop_config __user *
 	if (ret) {
 		fput(file);
 		return ret;
+	}
+
+	{
+		struct vdloop_device *other;
+		struct inode *ino = file_inode(file);
+		int id;
+
+		mutex_lock(&vdloop_ctl_mutex);
+		idr_for_each_entry(&vdloop_index_idr, other, id) {
+			if (other != lo && other->backing_file) {
+				struct inode *o_ino = file_inode(other->backing_file);
+				if (o_ino->i_sb->s_dev == ino->i_sb->s_dev &&
+				    o_ino->i_ino == ino->i_ino) {
+					mutex_unlock(&vdloop_ctl_mutex);
+					fput(file);
+					return -EBUSY;
+				}
+			}
+		}
+		mutex_unlock(&vdloop_ctl_mutex);
 	}
 
 	mutex_lock(&lo->lock);

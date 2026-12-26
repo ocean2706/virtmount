@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.2 (2026-12-26)
+- Added `(s_dev, i_ino)` backing-file overlap check (`-EBUSY`) in `vdloop_set_fd()` to prevent attaching the same `.vd` image to multiple `/dev/vdloopN` devices simultaneously.
+
+## 0.4.1 (2026-12-26)
+- Merged `qemu-code/` and `virtbox-code/` headers into `include/` so `kernel-vdloop-module` is self-contained.
+
 ## 0.4.0 (2026-12-26)
 - Implemented VHDX Metadata-region `virtual_size` parsing, BAT read/write/discard, and `vhdx_compact()`.
 - Implemented VMDK `vmdk_discard()` and `vmdk_compact()`.
