@@ -1,0 +1,3 @@
+obj-m := vdloop.o
+vdloop-y := vdloop_core.o fmt_vhdx.o fmt_vmdk.o
+ccflags-y := -I$(src)/../include
