@@ -1,5 +1,5 @@
 # virtmount
-r/w userspace/kernel module for mounting .vdi, .vmdk, .vhd, .vhdx, like on qemu-nbd 
+r/w userspace/kernel module for mounting .vdi, .vmdk, .vhd, .vhdx, NOT like  qemu-nbd, but as LOOP devices 
 
 ## Goals
 User must be able to setup a virtual disk image as local device tree
