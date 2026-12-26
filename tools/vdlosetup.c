@@ -13,7 +13,7 @@
 #include "vhdx_format.h"
 #include "vmdk_format.h"
 
-#define VDLOSETUP_VERSION "0.4.0"
+#define VDLOSETUP_VERSION "0.4.1"
 
 static enum vdloop_format detect_format(const char *path, const char *fmt_arg)
 {
