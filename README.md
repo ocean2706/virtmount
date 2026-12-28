@@ -9,8 +9,8 @@ Some existing userspace tools can be used but also more lowlevel kernel routines
 
 
 Old and somehow unclear goals, here
-```md
-Assuming vdiskload is a tool that can be used to inform linux kernel about disk format and partitions, the following commands will be available:
+
+""" Assuming vdiskload is a tool that can be used to inform linux kernel about disk format and partitions, the following commands will be available:
 
 vdiskload file.vmdk | file.vdi | file.qcow | file.qcow2 | file.vhd | file.vhdx |file.img | other future file formats
 or, you can ansamble a multiple partition images (sparse .img or compressed archive(@planning)) as a single disk, using a complex file definition (see .json sample)
@@ -31,6 +31,8 @@ Microsoft Windows 10 allow boot from special prepared vmdx at this time.
 
 ## OS Support
 Linux first.
-FreeBSD
+FreeBSD next
+
+"""
 hope Windows, in order to allow booting from other disk types.
 ```
