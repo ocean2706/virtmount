@@ -32,7 +32,7 @@ Microsoft Windows 10 allow boot from special prepared vmdx at this time.
 ## OS Support
 Linux first.
 FreeBSD next
-
+hope also early boot  Windows driver , in order to allow booting from other disk types than vhd/vhdx.
 """
-hope Windows, in order to allow booting from other disk types.
+
 ```
