@@ -26,4 +26,5 @@ sudo ./vdsk-dm dm-create libvirt_vm1 "$LOOP" "$SECTORS"
 sudo virsh shutdown vm1
 sudo ./vdsk-dm dm-remove libvirt_vm1
 sudo losetup -d "$LOOP"
+./vdsk-dm compact /var/lib/libvirt/images/vm1.vdsk   # optional offline du == ls
 ```

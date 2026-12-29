@@ -17,7 +17,16 @@ qm set 100 --scsi0 /dev/mapper/pve_vm100,discard=on
 ## 2. Import Flattened `.vdsk` into Proxmox Storage
 
 ```bash
-./vdsk-dm flatten-chain flat.vdsk delta2.vdsk delta1.vdsk base.vdsk
-./vdsk-dm export flat.vdsk /tmp/vm100.raw
+./vdsk-dm export delta2.vdsk delta1.vdsk base.vdsk /tmp/vm100.raw
 qm importdisk 100 /tmp/vm100.raw local-lvm --format raw
 ```
+
+## 3. Native `ublk` Block Device (`vdsk-ublkd`, No Out-of-Tree Kernel Module)
+
+```bash
+modprobe ublk_drv
+./vdsk-ublkd/vdsk-ublkd /var/lib/vz/images/100/disk.vdsk &
+# Exposes /dev/ublkb0 (supports host mount, dmsetup, or qm set 100 --scsi0 /dev/ublkb0,discard=on)
+```
+
+*(Note: Proxmox `pvesm` has no built-in `.vdsk` plugin; use `vdsk-ublkd` via a `systemd` unit or `PVE::Storage::Custom::*` hook, and run `dmsetup remove` / `vdsk-ublkd del <id>` on teardown.)*

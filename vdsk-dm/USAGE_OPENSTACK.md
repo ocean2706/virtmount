@@ -6,8 +6,7 @@ OpenStack Nova/Cinder expects `raw` or `qcow2` images. Use `vdsk-dm` to **verify
 
 ```bash
 ./vdsk-dm verify-chain delta2.vdsk delta1.vdsk base.vdsk
-./vdsk-dm flatten-chain flat.vdsk delta2.vdsk delta1.vdsk base.vdsk
-./vdsk-dm export flat.vdsk image.raw
+./vdsk-dm export delta2.vdsk delta1.vdsk base.vdsk image.raw
 
 openstack image create "vdsk-image" \
   --file image.raw \

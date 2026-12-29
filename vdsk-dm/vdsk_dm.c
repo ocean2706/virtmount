@@ -7,10 +7,13 @@
 #include <endian.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/fs.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -348,13 +351,20 @@ static void usage(const char *prog)
 		"  %s list-extents <delta.vdsk>\n"
 		"  %s resolve      <delta.vdsk> <virt_off> <len>\n"
 		"  %s flatten      <leaf.vdsk> <parent.vdsk> <out-base.vdsk> [--force]\n"
-		"  %s compact      <base.vdsk> <out-base.vdsk>\n"
-		"  %s export       <image.vdsk> <out.raw>\n"
+		"  %s compact      <base.vdsk> [out-base.vdsk] [--force]\n"
+		"  %s export       <image.vdsk> [<parent1.vdsk> ...] <out.raw>\n"
+		"  %s seal-golden  <base.vdsk>\n"
+		"  %s leaf-attach  <dm_name> <leaf.vdsk> <parent1.vdsk> [...]\n"
+		"  %s leaf-detach  <dm_name>\n"
+		"  %s snap-create  <base.vdsk> <snap.vdsk> [--force]\n"
+		"  %s snap-revert  <snap.vdsk> <base.vdsk> [--force]\n"
+		"  %s snap-commit  <leaf_snap.vdsk> [<parent1.vdsk> ...] <base.vdsk> [--force]\n"
 		"  %s info         <image.vdsk>\n"
 		"  %s dm-create    <dm_name> <backing_dev> <sectors> [offset_sectors]\n"
 		"  %s dm-remove    <dm_name>\n"
 		"  %s -V | --version\n",
-		prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog);
+		prog, prog, prog, prog, prog, prog, prog, prog, prog, prog,
+		prog, prog, prog, prog, prog, prog, prog, prog, prog, prog);
 }
 
 int main(int argc, char **argv)
@@ -759,46 +769,279 @@ int main(int argc, char **argv)
 		return 0;
 	}
 
-	if (strcmp(argv[1], "export") == 0 && argc == 4) {
-		struct vdsk_header_v1 hdr;
-		int in_fd, out_fd;
-		uint64_t vsize, poff, done = 0;
+	if (strcmp(argv[1], "export") == 0 && argc >= 4) {
+		const char *out_path = argv[argc - 1];
+		int n_layers = argc - 3;
+		struct vdsk_chain_layer layers[VDSK_MAX_CHAIN_DEPTH];
+		int out_fd, rc;
+		uint64_t vsize, done = 0;
 		uint8_t buf[65536];
 
-		if (load_hdr(argv[2], &hdr) < 0) {
-			perror(argv[2]);
+		if (n_layers == 1) {
+			struct vdsk_header_v1 hdr;
+			int in_fd;
+			uint64_t poff;
+			if (load_hdr(argv[2], &hdr) < 0) {
+				perror(argv[2]);
+				return 1;
+			}
+			if (le32toh(hdr.image_type) != VDSK_TYPE_BASE) {
+				fprintf(stderr, "vdsk-dm: export of DELTA image requires parent chain: export <leaf.vdsk> <parent1.vdsk> [...] <out.raw>\n");
+				return 1;
+			}
+			in_fd = open(argv[2], O_RDONLY);
+			out_fd = open(out_path, O_WRONLY | O_CREAT | O_EXCL, 0644);
+			if (in_fd < 0 || out_fd < 0) {
+				if (in_fd >= 0) close(in_fd);
+				if (out_fd >= 0) close(out_fd);
+				return 1;
+			}
+			vsize = le64toh(hdr.virtual_size);
+			poff = le64toh(hdr.payload_offset);
+			lseek(in_fd, (off_t)poff, SEEK_SET);
+			while (done < vsize) {
+				size_t chunk = (vsize - done) > sizeof(buf) ? sizeof(buf) : (size_t)(vsize - done);
+				ssize_t n = read(in_fd, buf, chunk);
+				if (n < 0 && errno == EINTR) continue;
+				if (n <= 0) memset(buf, 0, chunk);
+				else if ((size_t)n < chunk) memset(buf + n, 0, chunk - (size_t)n);
+				if (write_full(out_fd, buf, chunk) < 0) {
+					close(in_fd); close(out_fd);
+					return 1;
+				}
+				done += chunk;
+			}
+			fdatasync(out_fd);
+			close(in_fd);
+			close(out_fd);
+			printf("Exported %s -> %s (%llu bytes)\n", argv[2], out_path, (unsigned long long)vsize);
+			return 0;
+		}
+
+		rc = chain_load((const char *const *)&argv[2], n_layers, 1, layers);
+		if (rc != 0)
+			return rc;
+		out_fd = open(out_path, O_WRONLY | O_CREAT | O_EXCL, 0644);
+		if (out_fd < 0) {
+			perror(out_path);
+			chain_free(layers, n_layers);
 			return 1;
 		}
-		in_fd = open(argv[2], O_RDONLY);
-		out_fd = open(argv[3], O_WRONLY | O_CREAT | O_EXCL, 0644);
-		if (in_fd < 0 || out_fd < 0) {
-			if (in_fd >= 0) close(in_fd);
-			if (out_fd >= 0) close(out_fd);
-			return 1;
-		}
-		vsize = le64toh(hdr.virtual_size);
-		poff = le64toh(hdr.payload_offset);
-		lseek(in_fd, (off_t)poff, SEEK_SET);
+		vsize = le64toh(layers[0].hdr.virtual_size);
 		while (done < vsize) {
 			size_t chunk = (vsize - done) > sizeof(buf) ? sizeof(buf) : (size_t)(vsize - done);
-			ssize_t n = read(in_fd, buf, chunk);
-			if (n < 0 && errno == EINTR) continue;
-			if (n <= 0) memset(buf, 0, chunk);
-			else if ((size_t)n < chunk) memset(buf + n, 0, chunk - (size_t)n);
+			chain_read_slice(layers, n_layers, done, buf, chunk);
 			if (write_full(out_fd, buf, chunk) < 0) {
-				close(in_fd); close(out_fd);
+				close(out_fd);
+				chain_free(layers, n_layers);
 				return 1;
 			}
 			done += chunk;
 		}
 		fdatasync(out_fd);
-		close(in_fd);
 		close(out_fd);
-		printf("Exported %s -> %s (%llu bytes)\n", argv[2], argv[3], (unsigned long long)vsize);
+		chain_free(layers, n_layers);
+		printf("Exported chain (%d layers) %s -> %s (%llu bytes)\n",
+		       n_layers, argv[2], out_path, (unsigned long long)vsize);
 		return 0;
 	}
 
-	if (strcmp(argv[1], "compact") == 0 && argc == 4) {
+	if (strcmp(argv[1], "seal-golden") == 0 && argc == 3) {
+		struct vdsk_header_v1 hdr;
+		int fd = open(argv[2], O_RDWR);
+		if (fd < 0) { perror(argv[2]); return 1; }
+		if (load_hdr(argv[2], &hdr) < 0) { close(fd); return 1; }
+		if (le32toh(hdr.image_type) != VDSK_TYPE_BASE) {
+			fprintf(stderr, "vdsk-dm: seal-golden requires VDSK_TYPE_BASE\n");
+			close(fd);
+			return 1;
+		}
+		if (le64toh(hdr.flags) & VDSK_FLAG_DIRTY) {
+			fprintf(stderr, "vdsk-dm: refusing to seal DIRTY image\n");
+			close(fd);
+			return 5;
+		}
+		uint64_t fl = le64toh(hdr.flags) | VDSK_FLAG_READONLY;
+		hdr.flags = htole64(fl);
+		hdr.generation = htole64(le64toh(hdr.generation) + 1);
+		if (hdr_flush(fd, &hdr, 0) < 0) { close(fd); return 1; }
+		fchmod(fd, 0444);
+		close(fd);
+		printf("Sealed golden BASE %s (flags=0x%llx gen=%llu)\n",
+		       argv[2], (unsigned long long)fl,
+		       (unsigned long long)le64toh(hdr.generation));
+		return 0;
+	}
+
+	if (strcmp(argv[1], "snap-create") == 0 && (argc == 4 || argc == 5)) {
+		struct vdsk_header_v1 bhdr;
+		int force = (argc == 5 && strcmp(argv[4], "--force") == 0);
+		if (load_hdr(argv[2], &bhdr) < 0) { perror(argv[2]); return 1; }
+		if (le32toh(bhdr.image_type) != VDSK_TYPE_BASE) {
+			fprintf(stderr, "vdsk-dm: Mode 1 leaf-chain images do not support live snapshots; use flatten-chain/export\n");
+			return 6;
+		}
+		if (le64toh(bhdr.flags) & VDSK_FLAG_READONLY) {
+			fprintf(stderr, "vdsk-dm: refusing snap-create on read-only golden BASE\n");
+			return 6;
+		}
+		if ((le64toh(bhdr.flags) & VDSK_FLAG_DIRTY) && !force) {
+			fprintf(stderr, "vdsk-dm: base image is DIRTY (use --force)\n");
+			return 5;
+		}
+		char *cmd[] = { argv[0], "create-delta", argv[2], argv[3], force ? "--force" : NULL, NULL };
+		return run_cmd(cmd);
+	}
+
+	if (strcmp(argv[1], "snap-revert") == 0 && (argc == 4 || argc == 5)) {
+		int force = (argc == 5 && strcmp(argv[4], "--force") == 0);
+		struct vdsk_chain_layer layers[2];
+		int rc = chain_load((const char *const *)&argv[2], 2, force, layers);
+		if (rc != 0) return rc;
+		if (le64toh(layers[1].hdr.flags) & VDSK_FLAG_READONLY) {
+			fprintf(stderr, "vdsk-dm: refusing snap-revert onto read-only golden BASE\n");
+			chain_free(layers, 2);
+			return 6;
+		}
+		int bfd = open(argv[3], O_RDWR);
+		if (bfd < 0) { perror(argv[3]); chain_free(layers, 2); return 1; }
+		uint64_t vsize = le64toh(layers[0].hdr.virtual_size);
+		uint64_t poff = le64toh(layers[1].hdr.payload_offset);
+		layers[1].hdr.flags = htole64(le64toh(layers[1].hdr.flags) | VDSK_FLAG_DIRTY);
+		layers[1].hdr.generation = htole64(le64toh(layers[1].hdr.generation) + 1);
+		if (hdr_flush(bfd, &layers[1].hdr, 0) < 0) { close(bfd); chain_free(layers, 2); return 1; }
+		lseek(bfd, (off_t)poff, SEEK_SET);
+		uint8_t buf[65536];
+		uint64_t done = 0;
+		while (done < vsize) {
+			size_t chunk = (vsize - done) > sizeof(buf) ? sizeof(buf) : (size_t)(vsize - done);
+			chain_read_slice(layers, 2, done, buf, chunk);
+			if (write_full(bfd, buf, chunk) < 0) {
+				close(bfd); chain_free(layers, 2); return 1;
+			}
+			done += chunk;
+		}
+		fdatasync(bfd);
+		layers[1].hdr.flags = htole64(le64toh(layers[1].hdr.flags) & ~VDSK_FLAG_DIRTY);
+		if (hdr_flush(bfd, &layers[1].hdr, 0) < 0) { close(bfd); chain_free(layers, 2); return 1; }
+		close(bfd);
+		chain_free(layers, 2);
+		printf("Reverted %s -> %s\n", argv[2], argv[3]);
+		return 0;
+	}
+
+	if (strcmp(argv[1], "snap-commit") == 0 && argc >= 4) {
+		int force = (strcmp(argv[argc - 1], "--force") == 0);
+		int end_idx = force ? argc - 1 : argc;
+		const char *base_path = argv[end_idx - 1];
+		int n_layers = end_idx - 2;
+		struct vdsk_chain_layer layers[VDSK_MAX_CHAIN_DEPTH];
+		if (n_layers < 2) {
+			fprintf(stderr, "vdsk-dm: snap-commit requires <leaf_snap.vdsk> [<parent1.vdsk> ...] <base.vdsk>\n");
+			return 1;
+		}
+		int rc = chain_load((const char *const *)&argv[2], n_layers, force, layers);
+		if (rc != 0) return rc;
+		if (le64toh(layers[n_layers - 1].hdr.flags) & VDSK_FLAG_READONLY) {
+			fprintf(stderr, "vdsk-dm: refusing snap-commit into read-only golden BASE\n");
+			chain_free(layers, n_layers);
+			return 6;
+		}
+		int bfd = open(base_path, O_RDWR);
+		if (bfd < 0) { perror(base_path); chain_free(layers, n_layers); return 1; }
+		uint64_t vsize = le64toh(layers[0].hdr.virtual_size);
+		uint64_t poff = le64toh(layers[n_layers - 1].hdr.payload_offset);
+		layers[n_layers - 1].hdr.flags = htole64(le64toh(layers[n_layers - 1].hdr.flags) | VDSK_FLAG_DIRTY);
+		layers[n_layers - 1].hdr.generation = htole64(le64toh(layers[n_layers - 1].hdr.generation) + 1);
+		if (hdr_flush(bfd, &layers[n_layers - 1].hdr, 0) < 0) { close(bfd); chain_free(layers, n_layers); return 1; }
+		lseek(bfd, (off_t)poff, SEEK_SET);
+		uint8_t buf[65536];
+		uint64_t done = 0;
+		while (done < vsize) {
+			size_t chunk = (vsize - done) > sizeof(buf) ? sizeof(buf) : (size_t)(vsize - done);
+			chain_read_slice(layers, n_layers, done, buf, chunk);
+			if (write_full(bfd, buf, chunk) < 0) {
+				close(bfd); chain_free(layers, n_layers); return 1;
+			}
+			done += chunk;
+		}
+		fdatasync(bfd);
+		layers[n_layers - 1].hdr.flags = htole64(le64toh(layers[n_layers - 1].hdr.flags) & ~VDSK_FLAG_DIRTY);
+		if (hdr_flush(bfd, &layers[n_layers - 1].hdr, 0) < 0) { close(bfd); chain_free(layers, n_layers); return 1; }
+		close(bfd);
+		chain_free(layers, n_layers);
+		printf("Committed %d-layer snapshot chain into %s (gen=%llu)\n",
+		       n_layers, base_path,
+		       (unsigned long long)le64toh(layers[n_layers - 1].hdr.generation));
+		return 0;
+	}
+
+	if (strcmp(argv[1], "leaf-attach") == 0 && argc >= 5) {
+		const char *dm_name = argv[2];
+		int n_layers = argc - 3;
+		struct vdsk_chain_layer layers[VDSK_MAX_CHAIN_DEPTH];
+		int rc = chain_load((const char *const *)&argv[3], n_layers, 0, layers);
+		if (rc != 0) return rc;
+		if (le32toh(layers[0].hdr.image_type) != VDSK_TYPE_DELTA) {
+			fprintf(stderr, "vdsk-dm: leaf-attach requires a DELTA leaf; use dm-create for BASE\n");
+			chain_free(layers, n_layers);
+			return 1;
+		}
+		char raw_path[256];
+		snprintf(raw_path, sizeof(raw_path), "/tmp/.vdsk_leaf_%s.raw", dm_name);
+		int out_fd = open(raw_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+		if (out_fd < 0) { perror(raw_path); chain_free(layers, n_layers); return 1; }
+		uint64_t vsize = le64toh(layers[0].hdr.virtual_size);
+		uint64_t done = 0;
+		uint8_t buf[65536];
+		while (done < vsize) {
+			size_t chunk = (vsize - done) > sizeof(buf) ? sizeof(buf) : (size_t)(vsize - done);
+			chain_read_slice(layers, n_layers, done, buf, chunk);
+			if (write_full(out_fd, buf, chunk) < 0) {
+				close(out_fd); chain_free(layers, n_layers); return 1;
+			}
+			done += chunk;
+		}
+		fdatasync(out_fd);
+		close(out_fd);
+		chain_free(layers, n_layers);
+
+		char loop_cmd[320];
+		snprintf(loop_cmd, sizeof(loop_cmd), "losetup --find --show %s", raw_path);
+		FILE *fp = popen(loop_cmd, "r");
+		if (!fp) { perror("popen losetup"); return 1; }
+		char loop_dev[128] = {0};
+		if (!fgets(loop_dev, sizeof(loop_dev), fp)) { pclose(fp); return 1; }
+		pclose(fp);
+		loop_dev[strcspn(loop_dev, "\r\n")] = 0;
+		char sec_str[32];
+		snprintf(sec_str, sizeof(sec_str), "%llu", (unsigned long long)(vsize / 512ULL));
+		char *dm_cmd[] = { argv[0], "dm-create", (char *)dm_name, loop_dev, sec_str, "0", NULL };
+		rc = run_cmd(dm_cmd);
+		if (rc == 0)
+			printf("Attached Mode 1 leaf chain (%d layers) -> /dev/mapper/%s (backing=%s)\n",
+			       n_layers, dm_name, loop_dev);
+		return rc;
+	}
+
+	if (strcmp(argv[1], "leaf-detach") == 0 && argc == 3) {
+		const char *dm_name = argv[2];
+		char raw_path[256];
+		snprintf(raw_path, sizeof(raw_path), "/tmp/.vdsk_leaf_%s.raw", dm_name);
+		char *rm_cmd[] = { argv[0], "dm-remove", (char *)dm_name, NULL };
+		int rc = run_cmd(rm_cmd);
+		char det_cmd[320];
+		snprintf(det_cmd, sizeof(det_cmd), "losetup -j %s | cut -d: -f1 | xargs -r losetup -d", raw_path);
+		(void)system(det_cmd);
+		unlink(raw_path);
+		return rc;
+	}
+
+	if (strcmp(argv[1], "compact") == 0 && (argc == 3 || argc == 4 || argc == 5)) {
+		int force = (argc >= 4 && strcmp(argv[argc - 1], "--force") == 0);
+		int in_place = (argc == 3 || (argc == 4 && force));
+		char tmp_out[512];
+		const char *out_path = in_place ? tmp_out : argv[3];
 		struct vdsk_header_v1 hdr;
 		struct stat st;
 		int in_fd, out_fd;
@@ -809,17 +1052,57 @@ int main(int argc, char **argv)
 			perror(argv[2]);
 			return 1;
 		}
+		if (in_place) {
+			if (le32toh(hdr.image_type) != VDSK_TYPE_BASE) {
+				fprintf(stderr, "vdsk-dm: in-place compact requires VDSK_TYPE_BASE\n");
+				return 1;
+			}
+			if (le64toh(hdr.flags) & VDSK_FLAG_READONLY) {
+				fprintf(stderr, "vdsk-dm: refusing in-place compact on READONLY golden BASE\n");
+				return 6;
+			}
+			if (le64toh(hdr.flags) & VDSK_FLAG_DIRTY) {
+				fprintf(stderr, "vdsk-dm: refusing in-place compact on DIRTY BASE\n");
+				return 5;
+			}
+			char lchk[512];
+			snprintf(lchk, sizeof(lchk), "losetup -j '%s' 2>/dev/null", argv[2]);
+			FILE *lfp = popen(lchk, "r");
+			if (lfp) {
+				char lbuf[64] = {0};
+				if (fgets(lbuf, sizeof(lbuf), lfp) && lbuf[0] != '\0') {
+					pclose(lfp);
+					fprintf(stderr, "vdsk-dm: %s has active loop mapping; detach first\n", argv[2]);
+					return 1;
+				}
+				pclose(lfp);
+			}
+			snprintf(tmp_out, sizeof(tmp_out), "%s.compact.tmp", argv[2]);
+		}
 		in_fd = open(argv[2], O_RDONLY);
 		if (in_fd < 0 || fstat(in_fd, &st) < 0) {
 			if (in_fd >= 0) close(in_fd);
 			return 1;
 		}
+		if (in_place && st.st_nlink > 1 && !force) {
+			fprintf(stderr, "vdsk-dm: %s has %lu hardlinks; refusing in-place compact (use --force to break links)\n",
+				argv[2], (unsigned long)st.st_nlink);
+			close(in_fd);
+			return 1;
+		}
+		if (in_place && flock(in_fd, LOCK_EX | LOCK_NB) < 0) {
+			perror("flock");
+			close(in_fd);
+			return 1;
+		}
+		if (in_place)
+			unlink(out_path);
 		poff = le64toh(hdr.payload_offset);
 		copy_len = ((uint64_t)st.st_size > poff) ? ((uint64_t)st.st_size - poff) : 0;
-		out_fd = open(argv[3], O_WRONLY | O_CREAT | O_EXCL, 0644);
+		out_fd = open(out_path, O_WRONLY | O_CREAT | O_EXCL | (in_place ? O_NOFOLLOW : 0), 0644);
 		if (out_fd < 0) {
 			close(in_fd);
-			perror(argv[3]);
+			perror(out_path);
 			return 1;
 		}
 		hdr.flags = htole64(le64toh(hdr.flags) | VDSK_FLAG_PACKED);
@@ -829,6 +1112,7 @@ int main(int argc, char **argv)
 		    lseek(out_fd, (off_t)poff, SEEK_SET) < 0) {
 			close(in_fd);
 			close(out_fd);
+			if (in_place) unlink(out_path);
 			return 1;
 		}
 		while (copy_len > 0) {
@@ -836,6 +1120,7 @@ int main(int argc, char **argv)
 			if (read_full(in_fd, buf, chunk) < 0 || write_full(out_fd, buf, chunk) < 0) {
 				close(in_fd);
 				close(out_fd);
+				if (in_place) unlink(out_path);
 				return 1;
 			}
 			copy_len -= chunk;
@@ -843,11 +1128,37 @@ int main(int argc, char **argv)
 		if (hdr_flush(out_fd, &hdr, 0) < 0) {
 			close(in_fd);
 			close(out_fd);
+			if (in_place) unlink(out_path);
 			return 1;
+		}
+		if (in_place) {
+			if (fchown(out_fd, st.st_uid, st.st_gid) < 0) {
+				if (errno == EPERM) {
+					fprintf(stderr, "vdsk-dm: warning: fchown skipped (EPERM)\n");
+				} else {
+					perror("fchown");
+					close(in_fd);
+					close(out_fd);
+					unlink(out_path);
+					return 1;
+				}
+			}
+			if (fchmod(out_fd, st.st_mode & 07777) < 0) {
+				perror("fchmod");
+				close(in_fd);
+				close(out_fd);
+				unlink(out_path);
+				return 1;
+			}
 		}
 		close(in_fd);
 		close(out_fd);
-		printf("Compacted %s -> %s\n", argv[2], argv[3]);
+		if (in_place && rename(out_path, argv[2]) < 0) {
+			perror("rename");
+			unlink(out_path);
+			return 1;
+		}
+		printf("Compacted %s -> %s\n", argv[2], in_place ? argv[2] : out_path);
 		return 0;
 	}
 
@@ -885,6 +1196,41 @@ int main(int argc, char **argv)
 				off_sec = poff / ssz;
 			} else {
 				off_sec = VDSK_DEFAULT_ALIGN / 512ULL;
+			}
+		}
+		if (sectors == 0) {
+			fprintf(stderr, "vdsk-dm: sectors must be > 0\n");
+			return 1;
+		}
+		if (off_sec > UINT64_MAX - sectors) {
+			fprintf(stderr, "vdsk-dm: sector range overflow\n");
+			return 1;
+		}
+		int bfd = open(argv[3], O_RDONLY);
+		if (bfd >= 0) {
+			struct stat bst;
+			uint64_t dev_bytes = 0;
+			if (fstat(bfd, &bst) == 0) {
+				if (S_ISBLK(bst.st_mode)) {
+					if (ioctl(bfd, BLKGETSIZE64, &dev_bytes) != 0)
+						dev_bytes = 0;
+				} else if (S_ISREG(bst.st_mode)) {
+					dev_bytes = (uint64_t)bst.st_size;
+				}
+			}
+			close(bfd);
+			if (dev_bytes > 0) {
+				uint64_t dev_sec = dev_bytes / 512ULL;
+				uint64_t need_sec = off_sec + sectors;
+				if (dev_sec < need_sec) {
+					fprintf(stderr,
+						"vdsk-dm: backing '%s' too small: %llu sectors < required %llu (offset=%llu + len=%llu)\n",
+						argv[3], (unsigned long long)dev_sec,
+						(unsigned long long)need_sec,
+						(unsigned long long)off_sec,
+						(unsigned long long)sectors);
+					return 1;
+				}
 			}
 		}
 		snprintf(table, sizeof(table), "0 %llu linear %s %llu",

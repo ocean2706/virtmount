@@ -39,3 +39,10 @@ Separate from the host-side `test-qemu` contract check above, `task-1205` exerci
   - `vdsk-dm info`: `version=1 header_size=4096 payload_offset=4194304 virtual_size=1073741824 sector_size=512 flags=0x11 gen=1 crc32c=0xdd09803f`.
 - **Dirty / Generation Semantics**: `gen=1` with `flags=0x11` (no `VDSK_FLAG_DIRTY` bit) is expected after a clean `poweroff -f` on a `BASE` image. A `DELTA` image or crash-poweroff (`kill -9` QEMU) variant would require explicit dirty tracking.
 - **Teardown**: `umount`, `e2fsck -fn`, `kpartx -dv -p p`, `vdsk-dm dm-remove vdsk_alpine_e2e`, and `losetup -d` all ran on teardown, leaving zero stale loop or mapper nodes.
+
+---
+
+## 4. Kernel / Block-Layer Observations
+
+- **`WRITE_ZEROES` (`op 0x9`) on `loop` / `dm`**: `operation not supported` messages for `op 0x9:(WRITE_ZEROES)` on `loop` / `dm` are expected kernel fallback noise (the block layer falls back to normal zero-writes).
+- **`vdloop0` Sector `2048` / `206848` `EIO` (Dec 29)**: Observed `EIO` + journal-recovery on `vdloop0` at sectors `2048` and `206848` during earlier kernel-module testing; recorded here for `vdloop.ko` kernel-module re-verification.

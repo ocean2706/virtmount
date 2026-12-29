@@ -59,6 +59,10 @@ chmod +x "$TMP/bin/dmsetup"
 export DMSETUP_LOG="$TMP/dm.log"
 PATH="$TMP/bin:$PATH" "$BIN" dm-create test_vdsk /dev/loop0 2097152
 grep -q '^create test_vdsk --table 0 2097152 linear /dev/loop0 8192$' "$DMSETUP_LOG"
+# Negative: header-only/undersized backing image must fail before dmsetup runs
+rm -f "$DMSETUP_LOG"
+! PATH="$TMP/bin:$PATH" "$BIN" dm-create test_vdsk "$IMG" 2097152 2>/dev/null
+test ! -f "$DMSETUP_LOG"
 PATH="$TMP/bin:$PATH" "$BIN" dm-remove test_vdsk
 grep -q '^remove test_vdsk$' "$DMSETUP_LOG"
 
@@ -103,5 +107,39 @@ FLAT3="$TMP/flat3.vdsk"
 "$BIN" flatten-chain "$FLAT3" "$D2" "$D1" "$BASE3"
 "$BIN" info "$FLAT3" | grep -q 'flags=0x11'
 ! "$BIN" verify-chain "$D1" "$D1" "$BASE3" 2>/dev/null
+
+# 10. Mode 1 (seal-golden + chain-aware export + snap-create guard) & Mode 2 (snap-create/revert/commit)
+GOLDEN="$TMP/golden.vdsk"
+"$BIN" create "$GOLDEN" 16777216
+"$BIN" seal-golden "$GOLDEN"
+"$BIN" info "$GOLDEN" | grep -q 'flags=0x15'
+! "$BIN" snap-create "$GOLDEN" "$TMP/bad_snap.vdsk" 2>/dev/null
+! "$BIN" snap-create "$D2" "$TMP/bad_leaf_snap.vdsk" 2>/dev/null
+
+CHAIN_RAW="$TMP/chain.raw"
+"$BIN" export "$D2" "$D1" "$BASE3" "$CHAIN_RAW"
+[ "$(stat -c %s "$CHAIN_RAW")" -eq 16777216 ]
+
+WORK="$TMP/work.vdsk"
+SNAP1="$TMP/snap1.vdsk"
+"$BIN" create "$WORK" 16777216
+"$BIN" snap-create "$WORK" "$SNAP1"
+"$BIN" add-extent "$SNAP1" 0 4194304 1048576 1
+"$BIN" snap-revert "$SNAP1" "$WORK"
+! "$BIN" snap-commit "$SNAP1" "$WORK" 2>/dev/null
+SNAP2="$TMP/snap2.vdsk"
+"$BIN" snap-create "$WORK" "$SNAP2"
+"$BIN" add-extent "$SNAP2" 0 4194304 1048576 1
+"$BIN" snap-commit "$SNAP2" "$WORK"
+"$BIN" info "$WORK" | grep -q 'flags=0x11'
+"$BIN" compact "$WORK"
+"$BIN" info "$WORK" | grep -q 'flags=0x31'
+ln "$WORK" "$WORK.hl"
+! "$BIN" compact "$WORK" 2>/dev/null
+"$BIN" compact "$WORK" --force
+rm -f "$WORK.hl"
+DU_B=$(du -B1 "$WORK" | awk '{print $1}')
+LS_B=$(stat -c %s "$WORK")
+[ "$DU_B" -le "$LS_B" ]
 
 echo "ALL_VDSK_DM_TESTS_PASSED"
