@@ -50,12 +50,8 @@ int vdloop_kread_full(struct file *file, void *buf, size_t len, loff_t pos)
 
 	while (done < len) {
 		ssize_t n = kernel_read(file, (char *)buf + done, len - done, &pos);
-		if (n < 0)
-			return (int)n;
-		if (n == 0) {
-			memset((char *)buf + done, 0, len - done);
-			return 0;
-		}
+		if (n <= 0)
+			return n < 0 ? (int)n : -EIO;
 		done += (size_t)n;
 	}
 	return 0;
@@ -208,6 +204,10 @@ static int vdi_write(struct vdloop_device *lo, const void *buf, size_t len, loff
 		u32 new_blk = le32_to_cpu(st->hdr.blocks_allocated);
 
 		phys_blk = new_blk;
+		if (vfs_fallocate(lo->backing_file, 0,
+				  st->offset_data + ((loff_t)new_blk * st->block_size),
+				  st->block_size))
+			return -EIO;
 		le_blk = cpu_to_le32(new_blk);
 		st->bmap[blk_idx] = le_blk;
 		st->hdr.blocks_allocated = cpu_to_le32(new_blk + 1);

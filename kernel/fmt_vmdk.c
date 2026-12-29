@@ -116,6 +116,8 @@ static int vmdk_lookup_grain(struct file *file, struct vdloop_vmdk_state *st,
 		u32 new_sec = (u32)(eof >> 9);
 		__le32 le_sec = cpu_to_le32(new_sec);
 
+		if (vfs_fallocate(file, 0, eof, st->grain_bytes))
+			return -EIO;
 		gte_pos = ((loff_t)gt_sec << 9) + ((loff_t)gte_idx * sizeof(u32));
 		if (kernel_write(file, &le_sec, sizeof(le_sec), &gte_pos) != sizeof(le_sec))
 			return -EIO;
