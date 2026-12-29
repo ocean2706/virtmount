@@ -641,7 +641,14 @@ static int vdloop_add(int i)
 	if (err)
 		goto err_wq;
 
-	lo->disk = blk_mq_alloc_disk(&lo->tag_set, NULL, lo);
+	{
+		struct queue_limits lim = {
+			.logical_block_size = 512,
+			.max_hw_discard_sectors = UINT_MAX >> 9,
+			.discard_granularity = 4096,
+		};
+		lo->disk = blk_mq_alloc_disk(&lo->tag_set, &lim, lo);
+	}
 	if (IS_ERR(lo->disk)) {
 		err = PTR_ERR(lo->disk);
 		goto err_tag;
