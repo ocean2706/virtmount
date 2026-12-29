@@ -30,4 +30,22 @@ DELTA="$TMP/delta.vdsk"
 "$BIN" verify-chain "$DELTA" "$VDSK"
 ! "$BIN" snap-create "$VDSK" "$TMP/bad.vdsk" 2>/dev/null
 
+WORK="$TMP/work.vdsk"
+"$BIN" create "$WORK" 16777216
+"$BIN" info "$WORK" | grep -q 'virtual_size=16777216'
+"$BIN" snap-create "$WORK" "$TMP/snap1.vdsk"
+"$BIN" verify-chain "$TMP/snap1.vdsk" "$WORK"
+
+mkdir -p "$TMP/bin"
+cat >"$TMP/bin/dmsetup" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >"${DMSETUP_LOG:?}"
+EOF
+chmod +x "$TMP/bin/dmsetup"
+export DMSETUP_LOG="$TMP/dm.log"
+PATH="$TMP/bin:$PATH" "$BIN" dm-create tb_vdsk /dev/loop0 32768
+grep -q '^create tb_vdsk --table 0 32768 linear /dev/loop0 8192$' "$DMSETUP_LOG"
+PATH="$TMP/bin:$PATH" "$BIN" dm-remove tb_vdsk
+grep -q '^remove tb_vdsk$' "$DMSETUP_LOG"
+
 echo "ALL_VDSK_TOOLBOX_TESTS_PASSED"

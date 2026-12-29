@@ -15,7 +15,7 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
-const VERSION: &str = "0.2.0";
+const VERSION: &str = "0.9.5";
 const VDSK_MAGIC: &[u8; 8] = b"VDSK0001";
 const VDSK_HEADER_SIZE: usize = 4096;
 const VDSK_CRC_SPAN: usize = 256;

@@ -8,7 +8,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::process::{self, Command};
 
-const VERSION: &str = "0.1.0";
+const VERSION: &str = "0.9.5";
 const VDSK_MAGIC: &[u8; 8] = b"VDSK0001";
 const VDSK_HEADER_SIZE: usize = 4096;
 const VDSK_DEFAULT_ALIGN: u64 = 4 * 1024 * 1024;
@@ -342,6 +342,18 @@ fn cmd_compact(path: &str) -> io::Result<()> {
     Ok(())
 }
 
+fn resolve_vdublk_bin() -> String {
+    if let Ok(exe) = env::current_exe() {
+        if let Some(p) = exe.parent().and_then(|p| p.parent()).and_then(|p| p.parent()).and_then(|p| p.parent()) {
+            let cand = p.join("vdublk-rust/target/release/vdublk-rust");
+            if cand.exists() {
+                return cand.to_string_lossy().into_owned();
+            }
+        }
+    }
+    "vdublk-rust".into()
+}
+
 fn delegate_cmd(bin: &str, args: &[String]) -> ! {
     let st = Command::new(bin).args(args).status().unwrap_or_else(|e| {
         eprintln!("vdsk-toolbox: failed to run {bin}: {e}");
@@ -402,9 +414,13 @@ fn main() {
             cmd_dm_create(&args[2], &args[3], sec, off)
         }
         "dm-remove" if args.len() == 3 => cmd_dm_remove(&args[2]),
-        "ublk-attach" => delegate_cmd("../vdublk-rust/target/release/vdublk-rust", &args[2..]),
+        "ublk-attach" => {
+            let bin = resolve_vdublk_bin();
+            delegate_cmd(&bin, &args[2..])
+        }
         "ublk-detach" if args.len() == 3 => {
-            delegate_cmd("../vdublk-rust/target/release/vdublk-rust", &["del".into(), args[2].clone()])
+            let bin = resolve_vdublk_bin();
+            delegate_cmd(&bin, &["del".into(), args[2].clone()])
         }
         _ => {
             usage(&args[0]);
