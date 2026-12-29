@@ -458,7 +458,49 @@ static int open_foreign_if_applicable(const char *path, struct ublk_srv_state *s
 		s->f_block_size = 32U * 1024U * 1024U;
 		struct stat st;
 		if (fstat(fd, &st) < 0) { close(fd); return -1; }
-		s->virtual_size = (uint64_t)st.st_size;
+		uint64_t vsize = (uint64_t)st.st_size;
+		uint8_t rtbl[4096];
+		if (pread_full(fd, rtbl, sizeof(rtbl), 0x30000) == (ssize_t)sizeof(rtbl)) {
+			static const uint8_t meta_guid[16] = {
+				0x06, 0xa2, 0x7c, 0x8b, 0x90, 0x47, 0x9a, 0x4b,
+				0xb8, 0xfe, 0x57, 0x5f, 0x05, 0x0f, 0x88, 0x6e,
+			};
+			static const uint8_t vdisk_guid[16] = {
+				0x24, 0x42, 0xa5, 0x2f, 0x1b, 0xcd, 0x76, 0x48,
+				0xb2, 0x11, 0x5d, 0xbe, 0xd8, 0x3b, 0xf4, 0xb8,
+			};
+			uint32_t rcnt;
+			memcpy(&rcnt, rtbl + 8, 4);
+			rcnt = le32toh(rcnt);
+			if (rcnt > 127) rcnt = 127;
+			uint64_t meta_off = 0;
+			for (uint32_t i = 0; i < rcnt; i++) {
+				if (memcmp(rtbl + 16 + i * 32, meta_guid, 16) == 0) {
+					memcpy(&meta_off, rtbl + 16 + i * 32 + 16, 8);
+					meta_off = le64toh(meta_off);
+					break;
+				}
+			}
+			uint8_t mtbl[4096];
+			if (meta_off != 0 && pread_full(fd, mtbl, sizeof(mtbl), (off_t)meta_off) == (ssize_t)sizeof(mtbl)) {
+				uint16_t mcnt;
+				memcpy(&mcnt, mtbl + 10, 2);
+				mcnt = le16toh(mcnt);
+				if (mcnt > 127) mcnt = 127;
+				for (uint16_t i = 0; i < mcnt; i++) {
+					if (memcmp(mtbl + 32 + i * 32, vdisk_guid, 16) == 0) {
+						uint32_t ioff;
+						uint64_t vd_sz;
+						memcpy(&ioff, mtbl + 32 + i * 32 + 16, 4);
+						ioff = le32toh(ioff);
+						if (pread_full(fd, &vd_sz, 8, (off_t)(meta_off + ioff)) == 8)
+							vsize = le64toh(vd_sz);
+						break;
+					}
+				}
+			}
+		}
+		s->virtual_size = vsize;
 		s->readonly = 1;
 		return 1;
 	}
