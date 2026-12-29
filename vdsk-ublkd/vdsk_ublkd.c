@@ -650,6 +650,8 @@ static void *start_dev_thread(void *arg)
 
 static int parse_dev_id(const char *str, int *out)
 {
+	if (!str || *str == '\0')
+		return -1;
 	char *end = NULL;
 	errno = 0;
 	long v = strtol(str, &end, 10);
