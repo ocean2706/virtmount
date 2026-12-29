@@ -97,6 +97,10 @@ int main(int argc, char **argv)
 			perror(argv[2]);
 			return 1;
 		}
+		if (access(argv[3], F_OK) == 0) {
+			fprintf(stderr, "vdsnapshot: target already exists: %s\n", argv[3]);
+			return 1;
+		}
 		if (!realpath(argv[2], base_abs)) {
 			perror("realpath");
 			return 1;
