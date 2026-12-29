@@ -1,0 +1,24 @@
+# Using `.vdsk` with OpenStack (Glance / Cinder / Nova)
+
+OpenStack Nova/Cinder expects `raw` or `qcow2` images. Use `vdsk-dm` to **verify**, **flatten**, **compact**, and **export** `.vdsk` chains into Glance/Cinder.
+
+## 1. Flatten & Export `.vdsk` for Glance Upload
+
+```bash
+./vdsk-dm verify-chain delta2.vdsk delta1.vdsk base.vdsk
+./vdsk-dm flatten-chain flat.vdsk delta2.vdsk delta1.vdsk base.vdsk
+./vdsk-dm export flat.vdsk image.raw
+
+openstack image create "vdsk-image" \
+  --file image.raw \
+  --disk-format raw \
+  --container-format bare
+```
+
+## 2. Local Cinder / Compute Node Block Mapping
+
+```bash
+LOOP=$(sudo losetup -f --show /var/lib/cinder/volumes/vol1.vdsk)
+SECTORS=$(($(./vdsk-dm info /var/lib/cinder/volumes/vol1.vdsk | sed -n 's/.*virtual_size=\([0-9]*\).*/\1/p') / 512))
+sudo ./vdsk-dm dm-create cinder_vol1 "$LOOP" "$SECTORS"
+```
