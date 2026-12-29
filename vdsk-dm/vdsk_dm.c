@@ -17,7 +17,15 @@
 
 #include "vdsk_format.h"
 
-#define VDSK_DM_VERSION "0.3.0"
+#define VDSK_DM_VERSION "0.4.0"
+#define VDSK_MAX_CHAIN_DEPTH 64
+
+struct vdsk_chain_layer {
+	int fd;
+	struct vdsk_header_v1 hdr;
+	struct vdsk_extent_entry_v1 *ext;
+	uint64_t ext_count;
+};
 
 static uint32_t crc32c_sw(const void *data, size_t len)
 {
@@ -196,6 +204,113 @@ static int load_hdr(const char *path, struct vdsk_header_v1 *hdr)
 	return 0;
 }
 
+static void chain_free(struct vdsk_chain_layer *layers, int n)
+{
+	for (int i = 0; i < n; i++) {
+		free(layers[i].ext);
+		if (layers[i].fd >= 0)
+			close(layers[i].fd);
+	}
+}
+
+static int chain_load(const char *const *paths, int count, int force,
+		      struct vdsk_chain_layer *layers)
+{
+	if (count <= 0 || count > VDSK_MAX_CHAIN_DEPTH) {
+		fprintf(stderr, "Chain depth %d out of bounds (1..%d)\n", count, VDSK_MAX_CHAIN_DEPTH);
+		return 4;
+	}
+	for (int i = 0; i < count; i++) {
+		layers[i].fd = -1;
+		layers[i].ext = NULL;
+		layers[i].ext_count = 0;
+	}
+	for (int i = 0; i < count; i++) {
+		if (load_hdr(paths[i], &layers[i].hdr) < 0) {
+			fprintf(stderr, "Chain header error: %s\n", paths[i]);
+			chain_free(layers, count);
+			return 4;
+		}
+		if ((le64toh(layers[i].hdr.flags) & VDSK_FLAG_DIRTY) && !force) {
+			fprintf(stderr, "Layer %s has VDSK_FLAG_DIRTY set (use --force)\n", paths[i]);
+			chain_free(layers, count);
+			return 5;
+		}
+		for (int j = 0; j < i; j++) {
+			if (memcmp(layers[i].hdr.image_uuid, layers[j].hdr.image_uuid, VDSK_UUID_LEN) == 0) {
+				fprintf(stderr, "Cycle detected in chain at %s\n", paths[i]);
+				chain_free(layers, count);
+				return 4;
+			}
+		}
+		if (i > 0) {
+			uint8_t dig[32];
+			hdr_digest(&layers[i].hdr, dig);
+			if (memcmp(layers[i - 1].hdr.parent_uuid, layers[i].hdr.image_uuid, VDSK_UUID_LEN) != 0 ||
+			    memcmp(layers[i - 1].hdr.parent_digest, dig, 32) != 0) {
+				fprintf(stderr, "Chain mismatch at hop %d -> %d\n", i - 1, i);
+				chain_free(layers, count);
+				return 4;
+			}
+		}
+		layers[i].fd = open(paths[i], O_RDONLY);
+		if (layers[i].fd < 0) {
+			chain_free(layers, count);
+			return 4;
+		}
+		if (le32toh(layers[i].hdr.image_type) == VDSK_TYPE_DELTA) {
+			uint64_t cnt = le64toh(layers[i].hdr.index_entries);
+			uint64_t idx_off = le64toh(layers[i].hdr.index_offset);
+			if (cnt > 0) {
+				layers[i].ext = calloc(cnt, sizeof(struct vdsk_extent_entry_v1));
+				if (!layers[i].ext ||
+				    lseek(layers[i].fd, (off_t)idx_off, SEEK_SET) < 0 ||
+				    read_full(layers[i].fd, layers[i].ext, cnt * sizeof(struct vdsk_extent_entry_v1)) < 0) {
+					chain_free(layers, count);
+					return 4;
+				}
+				layers[i].ext_count = cnt;
+			}
+		}
+	}
+	if (le32toh(layers[count - 1].hdr.image_type) != VDSK_TYPE_BASE) {
+		fprintf(stderr, "Chain does not terminate at VDSK_TYPE_BASE\n");
+		chain_free(layers, count);
+		return 4;
+	}
+	return 0;
+}
+
+static void chain_read_slice(const struct vdsk_chain_layer *layers, int count,
+			     uint64_t virt_off, uint8_t *buf, size_t len)
+{
+	memset(buf, 0, len);
+	for (int l = 0; l < count; l++) {
+		if (le32toh(layers[l].hdr.image_type) == VDSK_TYPE_BASE) {
+			uint64_t poff = le64toh(layers[l].hdr.payload_offset);
+			lseek(layers[l].fd, (off_t)(poff + virt_off), SEEK_SET);
+			(void)read(layers[l].fd, buf, len);
+			return;
+		}
+		for (uint64_t i = 0; i < layers[l].ext_count; i++) {
+			uint64_t ev = le64toh(layers[l].ext[i].virt_offset);
+			uint64_t el = le64toh(layers[l].ext[i].length);
+			uint32_t es = le32toh(layers[l].ext[i].state);
+			if (virt_off >= ev && virt_off < ev + el) {
+				if (es == VDSK_EXT_DATA) {
+					uint64_t phys = le64toh(layers[l].ext[i].phys_offset) + (virt_off - ev);
+					lseek(layers[l].fd, (off_t)phys, SEEK_SET);
+					(void)read(layers[l].fd, buf, len);
+					return;
+				}
+				if (es == VDSK_EXT_ZERO)
+					return; /* already zeroed */
+				break; /* VDSK_EXT_PARENT */
+			}
+		}
+	}
+}
+
 static int run_cmd(char *const argv[])
 {
 	pid_t pid = fork();
@@ -227,7 +342,8 @@ static void usage(const char *prog)
 		"Usage:\n"
 		"  %s create       <image.vdsk> <size_bytes>\n"
 		"  %s create-delta <parent.vdsk> <delta.vdsk> [--force]\n"
-		"  %s verify-chain <delta.vdsk> <parent.vdsk>\n"
+		"  %s verify-chain  <leaf.vdsk> <parent1.vdsk> [...]\n"
+		"  %s flatten-chain <out-base.vdsk> <leaf.vdsk> <parent1.vdsk> [...] [--force]\n"
 		"  %s add-extent   <delta.vdsk> <virt_off> <phys_off> <len> <state>\n"
 		"  %s list-extents <delta.vdsk>\n"
 		"  %s resolve      <delta.vdsk> <virt_off> <len>\n"
@@ -238,7 +354,7 @@ static void usage(const char *prog)
 		"  %s dm-create    <dm_name> <backing_dev> <sectors> [offset_sectors]\n"
 		"  %s dm-remove    <dm_name>\n"
 		"  %s -V | --version\n",
-		prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog);
+		prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog);
 }
 
 int main(int argc, char **argv)
@@ -347,21 +463,67 @@ int main(int argc, char **argv)
 		return 0;
 	}
 
-	if (strcmp(argv[1], "verify-chain") == 0 && argc == 4) {
-		struct vdsk_header_v1 dhdr, phdr;
-		uint8_t dig[32];
+	if (strcmp(argv[1], "verify-chain") == 0 && argc >= 4) {
+		struct vdsk_chain_layer layers[VDSK_MAX_CHAIN_DEPTH];
+		int rc = chain_load((const char *const *)&argv[2], argc - 2, 1, layers);
+		if (rc != 0)
+			return rc;
+		chain_free(layers, argc - 2);
+		printf("Chain verified (%d layers): OK\n", argc - 2);
+		return 0;
+	}
 
-		if (load_hdr(argv[2], &dhdr) < 0 || load_hdr(argv[3], &phdr) < 0) {
-			fprintf(stderr, "Chain header error\n");
-			return 4;
+	if (strcmp(argv[1], "flatten-chain") == 0 && argc >= 5) {
+		int force = (strcmp(argv[argc - 1], "--force") == 0);
+		int n_layers = force ? (argc - 4) : (argc - 3);
+		struct vdsk_chain_layer layers[VDSK_MAX_CHAIN_DEPTH];
+		struct vdsk_header_v1 ohdr;
+		uint64_t vsize, poff, done = 0;
+		uint8_t buf[65536];
+		int ofd, rc;
+
+		if (n_layers < 2) {
+			usage(argv[0]);
+			return 1;
 		}
-		hdr_digest(&phdr, dig);
-		if (memcmp(dhdr.parent_uuid, phdr.image_uuid, VDSK_UUID_LEN) != 0 ||
-		    memcmp(dhdr.parent_digest, dig, 32) != 0) {
-			fprintf(stderr, "Chain verification failed: UUID/digest mismatch\n");
-			return 4;
+		rc = chain_load((const char *const *)&argv[3], n_layers, force, layers);
+		if (rc != 0)
+			return rc;
+
+		vsize = le64toh(layers[0].hdr.virtual_size);
+		poff = VDSK_DEFAULT_ALIGN;
+		memset(&ohdr, 0, sizeof(ohdr));
+		memcpy(ohdr.magic, VDSK_MAGIC_STR, VDSK_MAGIC_LEN);
+		ohdr.version = htole32(VDSK_VERSION_1);
+		ohdr.header_size = htole32(VDSK_HEADER_SIZE);
+		ohdr.image_type = htole32(VDSK_TYPE_BASE);
+		ohdr.payload_offset = htole64(poff);
+		ohdr.virtual_size = layers[0].hdr.virtual_size;
+		ohdr.sector_size = layers[0].hdr.sector_size;
+		ohdr.flags = htole64(VDSK_FLAG_THIN | VDSK_FLAG_ALIGNED_PAYLOAD);
+
+		ofd = open(argv[2], O_WRONLY | O_CREAT | O_EXCL, 0644);
+		if (ofd < 0 || hdr_flush(ofd, &ohdr, 1) < 0 ||
+		    ftruncate(ofd, (off_t)(poff + vsize)) < 0 ||
+		    lseek(ofd, (off_t)poff, SEEK_SET) < 0) {
+			if (ofd >= 0) close(ofd);
+			chain_free(layers, n_layers);
+			return 1;
 		}
-		printf("Chain verified: OK\n");
+		while (done < vsize) {
+			size_t chunk = (vsize - done) > sizeof(buf) ? sizeof(buf) : (size_t)(vsize - done);
+			chain_read_slice(layers, n_layers, done, buf, chunk);
+			if (write_full(ofd, buf, chunk) < 0) {
+				close(ofd);
+				chain_free(layers, n_layers);
+				return 1;
+			}
+			done += chunk;
+		}
+		hdr_flush(ofd, &ohdr, 0);
+		close(ofd);
+		chain_free(layers, n_layers);
+		printf("Flattened %d-layer chain -> %s\n", n_layers, argv[2]);
 		return 0;
 	}
 

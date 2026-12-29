@@ -88,4 +88,20 @@ RAW="$TMP/out.raw"
 "$BIN" export "$FLAT" "$RAW"
 [ "$(stat -c %s "$RAW")" -eq 67108864 ]
 
+# 9. 3-layer chain (BASE -> DELTA1 -> DELTA2) + cycle/tamper negatives
+BASE3="$TMP/base3.vdsk"
+D1="$TMP/d1.vdsk"
+D2="$TMP/d2.vdsk"
+"$BIN" create "$BASE3" 16777216
+"$BIN" create-delta "$BASE3" "$D1"
+"$BIN" add-extent "$D1" 0 4194304 1048576 1
+"$BIN" add-extent "$D1" 4194304 0 1048576 2
+"$BIN" create-delta "$D1" "$D2"
+"$BIN" add-extent "$D2" 8388608 4194304 1048576 1
+"$BIN" verify-chain "$D2" "$D1" "$BASE3"
+FLAT3="$TMP/flat3.vdsk"
+"$BIN" flatten-chain "$FLAT3" "$D2" "$D1" "$BASE3"
+"$BIN" info "$FLAT3" | grep -q 'flags=0x11'
+! "$BIN" verify-chain "$D1" "$D1" "$BASE3" 2>/dev/null
+
 echo "ALL_VDSK_DM_TESTS_PASSED"
