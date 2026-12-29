@@ -10,4 +10,5 @@ Module.symvers
 modules.order
 tools/vdlosetup
 *.vdi
+*.raw
 test.vdi
