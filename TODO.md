@@ -1,15 +1,15 @@
-# TODO
+# TODO (`VDSK v1` / `ublk` / `vhost-user-blk`)
 
-## Snapshots & Differencing Images
-- [ ] **Snapshotting (`vdsnapshot`):** Implement offline snapshot creation, listing, merging, and deletion across `.vdi`, `.vmdk`, and `.vhd`/`.vhdx`/`.vpc` (treated as one format).
-- [ ] **Live Snapshotting:** Support online/live snapshot creation and backing-chain switching while `/dev/vdloopN` is attached.
-- [ ] **Parent-chain reads:** Resolve unallocated blocks in differencing images by walking parent backing files.
+> Note: `vdloop.ko` and `vdlosetup` are deprecated; active development is on `vdsk-toolbox`, `vdublk-rust`, `vdsk-ublkd`, `vdsk-vhost-user-blk`, and `vdsk-dm`.
 
-## Format Backends
-- [x] **VHDX (`fmt_vhdx.c`):** Metadata-region `virtual_size` parsing, BAT read/write/discard, and `vhdx_compact`.
-- [x] **VMDK (`fmt_vmdk.c`):** Grain-table read/write, `vmdk_discard`, and `vmdk_compact`.
-- [ ] **QCOW2:** Add `fmt_qcow2.c` backend.
+## Completed (`v0.9.5`)
+- [x] **`VDSK v1` Format (`vdsk-specs/VDSK_SPEC.md`):** `4 KiB` header, `CRC32C`, `4 MiB` `payload_offset`, `du == ls` (`VDSK_FLAG_PACKED`), Mode 1 & Mode 2 lifecycles.
+- [x] **Snapshotting & Golden Images (`vdsk-dm`, `vdsk-toolbox`):** `seal-golden`, `create-delta`, `verify-chain`, `flatten-chain`, `snap-create`, `snap-revert`, `snap-commit`, and offline `compact`.
+- [x] **`ublk` Userspace Servers (`vdsk-ublkd`, `vdublk-rust`):** `io_uring` (`/dev/ublk-control` + `/dev/ublkcN`) with native `VDSK`, `VDI`, `VMDK`, and `VHDX` (`VHDX_VIRTUAL_DISK_SIZE_GUID`) support.
+- [x] **`vhost-user-blk` (`vdsk-vhost-user-blk`):** Direct QEMU `vhost-user-blk-pci` attach without `losetup`/`dmsetup`.
+- [x] **Format Backends (Legacy `vdloop.ko`):** `VHDX (fmt_vhdx.c)` and `VMDK (fmt_vmdk.c)`.
 
-## Driver & Tooling
-- [ ] **`vdlosetup -a`:** Implement listing all attached `/dev/vdloopN` devices with backing file paths.
-- [ ] **DKMS & Initramfs:** Add `dracut` / `mkinitfs` hooks for native `.vd` rootfs boot.
+## Remaining / Future
+- [ ] **`vdublk-rust` / `vdsk-ublkd` Live `DELTA` Writes:** Direct in-daemon extent allocation on `DELTA` overlays (currently RO; use `vdsk-dm`/`vdsk-toolbox` for `BASE` snapshots).
+- [ ] **Proxmox `pvesm` Plugin:** `PVE::Storage::Custom::*` integration for `.vdsk` + `ublk`.
+- [ ] **Legacy `vdloop.ko` (Deprecated):** `QCOW2`, `vdlosetup -a`, and `DKMS`/initramfs hooks remain archived.

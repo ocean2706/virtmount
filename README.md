@@ -47,3 +47,15 @@ The `VDSK v1` format (`vdsk-specs/VDSK_SPEC.md`) uses a `4 KiB` primary header (
 - [Proxmox VE Usage](vdsk-dm/USAGE_PROXMOX.md)
 - [Libvirt / `virsh` Usage](vdsk-dm/USAGE_LIBVIRT.md)
 - [OpenStack / CloudStack Usage](vdsk-dm/USAGE_OPENSTACK.md)
+
+---
+
+## Enterprise, Large Disks, & Storage-Level Efficiency (In-Progress Analysis)
+
+- **Direct Block Backing Over Monolithic Files:** For large-volume enterprise workloads, direct block backing via **Ceph (RBD)**, **LVM slicing**, or similar block storage backends is preferred over multi-terabyte flat/sparse disk files, regardless of backend quality.
+- **Project Purpose:** Provide a unified layer for **disk introspection**, **ease of migration and preparation tasks**, and **golden image management** across heterogeneous hypervisors and storage backends.
+- **Storage-Layer Deduplication & Compression:** Deduplication and compression belong at the storage layer (Ceph/RBD, LVM/thin-pool, ZFS, or host filesystem) rather than re-implemented inside image formats.
+- **How `VDSK v1` Aligns:**
+  - `origin_type` tracks provenance (`RAW`, `LV`, `RBD`, `NBD`, `CEPH`) without coupling payload layout to a single backend.
+  - `4 MiB` (`4194304`-byte) aligned `payload_offset` maps cleanly to `dm-linear` / block-device extents without unaligned RMW penalties.
+  - `VDSK_EXT_ZERO` barriers and offline `compact` (`VDSK_FLAG_PACKED`, `du == ls`) keep freed space reclaimable and predictable for underlying thin-provisioned storage.
