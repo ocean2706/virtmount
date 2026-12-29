@@ -200,7 +200,7 @@ int main(int argc, char **argv)
 		dhdr.payload_offset = htole64(VDSK_DEFAULT_ALIGN);
 		dhdr.virtual_size = phdr.virtual_size;
 		dhdr.sector_size = phdr.sector_size;
-		dhdr.flags = htole64(VDSK_FLAG_THIN | VDSK_FLAG_ALIGNED_PAYLOAD);
+		dhdr.flags = htole64(VDSK_FLAG_THIN | VDSK_FLAG_ALIGNED_PAYLOAD | VDSK_FLAG_EXTENT_INDEX);
 		memcpy(dhdr.parent_uuid, phdr.image_uuid, VDSK_UUID_LEN);
 		dhdr.index_offset = htole64(VDSK_HEADER_SIZE);
 		dhdr.index_entries = 0;
@@ -251,11 +251,22 @@ int main(int argc, char **argv)
 			return 1;
 		}
 
+		uint64_t voff = parse_u64(argv[3], "virt_off");
+		uint64_t poff = parse_u64(argv[4], "phys_off");
+		uint64_t elen = parse_u64(argv[5], "len");
+		uint32_t estate = (uint32_t)parse_u64(argv[6], "state");
+
+		if (elen == 0 || (estate == 1 && poff == 0)) {
+			fprintf(stderr, "Invalid extent parameters (len=%llu phys=%llu state=%u)\n",
+				(unsigned long long)elen, (unsigned long long)poff, estate);
+			close(fd);
+			return 1;
+		}
 		memset(&ext, 0, sizeof(ext));
-		ext.virt_offset = htole64(parse_u64(argv[3], "virt_off"));
-		ext.phys_offset = htole64(parse_u64(argv[4], "phys_off"));
-		ext.length = htole64(parse_u64(argv[5], "len"));
-		ext.state = htole32((uint32_t)parse_u64(argv[6], "state"));
+		ext.virt_offset = htole64(voff);
+		ext.phys_offset = htole64(poff);
+		ext.length = htole64(elen);
+		ext.state = htole32(estate);
 
 		if (lseek(fd, (off_t)(idx_off + cnt * sizeof(ext)), SEEK_SET) < 0 ||
 		    write_full(fd, &ext, sizeof(ext)) < 0) {
