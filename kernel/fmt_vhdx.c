@@ -215,7 +215,7 @@ static int vhdx_write(struct vdloop_device *lo, const void *buf, size_t len, lof
 
 	entry = le64_to_cpu(st->bat[idx]);
 	if ((entry & VHDX_BAT_STATE_MASK) != VHDX_BAT_PAYLOAD_PRESENT) {
-		loff_t eof = round_up(i_size_read(file_inode(st->file)), 1024ULL * 1024ULL);
+		loff_t eof = round_up(i_size_read(file_inode(st->file)), (loff_t)st->block_size);
 		__le64 le_ent = cpu_to_le64((u64)eof | VHDX_BAT_PAYLOAD_PRESENT);
 		loff_t bat_pos = st->bat_offset + ((loff_t)idx * sizeof(u64));
 

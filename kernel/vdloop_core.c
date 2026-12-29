@@ -267,12 +267,14 @@ static int vdi_compact(struct vdloop_device *lo)
 	}
 
 	kvfree(buf);
-	st->hdr.blocks_allocated = cpu_to_le32(alloc);
-	{
-		loff_t hdr_pos = offsetof(struct vdi_header, blocks_allocated);
-		kernel_write(lo->backing_file, &st->hdr.blocks_allocated, sizeof(u32), &hdr_pos);
+	if (ret == 0) {
+		st->hdr.blocks_allocated = cpu_to_le32(alloc);
+		{
+			loff_t hdr_pos = offsetof(struct vdi_header, blocks_allocated);
+			kernel_write(lo->backing_file, &st->hdr.blocks_allocated, sizeof(u32), &hdr_pos);
+		}
+		vfs_truncate(&lo->backing_file->f_path, st->offset_data + ((loff_t)alloc * st->block_size));
 	}
-	vfs_truncate(&lo->backing_file->f_path, st->offset_data + ((loff_t)alloc * st->block_size));
 	return ret;
 }
 
@@ -288,6 +290,8 @@ static const struct vdloop_fmt_ops vdi_fmt_ops = {
 };
 
 static int vdloop_major;
+static DEFINE_IDR(vdloop_index_idr);
+static DEFINE_MUTEX(vdloop_ctl_mutex);
 
 extern const struct vdloop_fmt_ops vhdx_fmt_ops;
 extern const struct vdloop_fmt_ops vmdk_fmt_ops;
@@ -309,9 +313,6 @@ static int vdloop_validate_file(struct file *file)
 	return 0;
 }
 
-static struct idr vdloop_index_idr;
-static struct mutex vdloop_ctl_mutex;
-
 static int vdloop_set_fd(struct vdloop_device *lo, struct vdloop_config __user *arg)
 {
 	struct vdloop_config cfg;
@@ -328,10 +329,11 @@ static int vdloop_set_fd(struct vdloop_device *lo, struct vdloop_config __user *
 		return -EOVERFLOW;
 
 	switch (cfg.format) {
+	case VDLOOP_FMT_RAW:  ops = &raw_fmt_ops; break;
 	case VDLOOP_FMT_VDI:  ops = &vdi_fmt_ops; break;
 	case VDLOOP_FMT_VMDK: ops = &vmdk_fmt_ops; break;
 	case VDLOOP_FMT_VHDX: ops = &vhdx_fmt_ops; break;
-	default:              ops = &raw_fmt_ops; break;
+	default:              return -EOPNOTSUPP;
 	}
 	file = fget(cfg.fd);
 	if (!file)
@@ -375,6 +377,17 @@ static int vdloop_set_fd(struct vdloop_device *lo, struct vdloop_config __user *
 		fput(file);
 		return ret;
 	}
+	if (cfg.offset > vsize) {
+		if (ops->close)
+			ops->close(lo);
+		mutex_unlock(&lo->lock);
+		fput(file);
+		return -EINVAL;
+	}
+	vsize -= cfg.offset;
+	if (cfg.size_limit && cfg.size_limit < vsize)
+		vsize = cfg.size_limit;
+
 	lo->backing_file = file;
 	lo->fmt_ops = ops;
 	lo->cfg = cfg;
@@ -423,16 +436,30 @@ static int vdloop_ioctl(struct block_device *bdev, blk_mode_t mode,
 		return vdloop_set_fd(lo, (struct vdloop_config __user *)arg);
 	case VDLOOP_CLR_FD:
 		return vdloop_clr_fd(lo);
-	case VDLOOP_GET_STATUS:
-		if (copy_to_user((void __user *)arg, &lo->cfg, sizeof(lo->cfg)))
+	case VDLOOP_GET_STATUS: {
+		struct vdloop_config cfg_copy;
+
+		mutex_lock(&lo->lock);
+		cfg_copy = lo->cfg;
+		mutex_unlock(&lo->lock);
+		if (copy_to_user((void __user *)arg, &cfg_copy, sizeof(cfg_copy)))
 			return -EFAULT;
 		return 0;
+	}
 	case VDLOOP_COMPACT: {
 		int ret = -EOPNOTSUPP;
+		unsigned int memflags;
+
+		if (disk_openers(lo->disk) > 1)
+			return -EBUSY;
+
+		memflags = blk_mq_freeze_queue(lo->disk->queue);
+		flush_workqueue(lo->wq);
 		mutex_lock(&lo->lock);
 		if (lo->backing_file && lo->fmt_ops && lo->fmt_ops->compact)
 			ret = lo->fmt_ops->compact(lo);
 		mutex_unlock(&lo->lock);
+		blk_mq_unfreeze_queue(lo->disk->queue, memflags);
 		return ret;
 	}
 	default:
@@ -473,6 +500,14 @@ static void vdloop_handle_rq(struct work_struct *work)
 		ret = -EROFS;
 		goto done;
 	}
+
+	if (pos + blk_rq_bytes(rq) > (get_capacity(lo->disk) << 9)) {
+		mutex_unlock(&lo->lock);
+		ret = -EIO;
+		goto done;
+	}
+
+	pos += lo->cfg.offset;
 
 	if (req_op(rq) == REQ_OP_FLUSH) {
 		if (lo->fmt_ops && lo->fmt_ops->flush)
@@ -529,8 +564,7 @@ static const struct blk_mq_ops vdloop_mq_ops = {
 	.queue_rq = vdloop_queue_rq,
 };
 
-static DEFINE_IDR(vdloop_index_idr);
-static DEFINE_MUTEX(vdloop_ctl_mutex);
+/* vdloop_index_idr and vdloop_ctl_mutex defined at top */
 
 static int vdloop_add(int i)
 {

@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <getopt.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,6 +14,20 @@
 #include "vdi_format.h"
 #include "vhdx_format.h"
 #include "vmdk_format.h"
+
+static unsigned long long parse_u64(const char *s, const char *name)
+{
+	char *end = NULL;
+	unsigned long long val;
+
+	errno = 0;
+	val = strtoull(s, &end, 0);
+	if (errno || !end || *end != '\0') {
+		fprintf(stderr, "Invalid %s: %s\n", name, s);
+		exit(1);
+	}
+	return val;
+}
 
 #define VDLOSETUP_VERSION "0.4.2"
 
@@ -98,9 +114,17 @@ int main(int argc, char **argv)
 		case 'f': find = 1; break;
 		case 's': status = 1; break;
 		case 'F': fmt_arg = optarg; break;
-		case 'o': offset = strtoull(optarg, NULL, 0); break;
-		case 1000: sizelimit = strtoull(optarg, NULL, 0); break;
-		case 'b': sector_size = (unsigned int)strtoul(optarg, NULL, 0); break;
+		case 'o': offset = parse_u64(optarg, "offset"); break;
+		case 1000: sizelimit = parse_u64(optarg, "sizelimit"); break;
+		case 'b': {
+			unsigned long long ss = parse_u64(optarg, "sector-size");
+			if (ss != 512 && ss != 4096) {
+				fprintf(stderr, "sector-size must be 512 or 4096\n");
+				return 1;
+			}
+			sector_size = (unsigned int)ss;
+			break;
+		}
 		case 'P': partscan = 1; break;
 		case 'r': ro = 1; break;
 		case 'v': verbose = 1; break;
@@ -127,34 +151,31 @@ int main(int argc, char **argv)
 	}
 
 	if (all) {
-		char path[32];
-		for (int i = 0; i < 16; i++) {
-			snprintf(path, sizeof(path), "/dev/vdloop%d", i);
-			if (access(path, F_OK) != 0)
+		DIR *d = opendir("/sys/block");
+		struct dirent *ent;
+
+		if (!d) {
+			perror("opendir /sys/block");
+			return 1;
+		}
+		while ((ent = readdir(d)) != NULL) {
+			char path[280];
+			if (strncmp(ent->d_name, "vdloop", 6) != 0)
 				continue;
+			snprintf(path, sizeof(path), "/dev/%s", ent->d_name);
 			int fd = open(path, O_RDONLY);
 			if (fd < 0)
 				continue;
 			struct vdloop_config cfg = {0};
-			if (ioctl(fd, VDLOOP_GET_STATUS, &cfg) == 0) {
-				if (find && cfg.version == 0) {
-					printf("%s\n", path);
-					close(fd);
-					return 0;
-				}
-				if (all && cfg.version != 0) {
-					printf("%s: format=%u flags=0x%x sector_size=%u offset=%llu size_limit=%llu\n",
-					       path, cfg.format, cfg.flags, cfg.sector_size,
-					       (unsigned long long)cfg.offset,
-					       (unsigned long long)cfg.size_limit);
-				}
+			if (ioctl(fd, VDLOOP_GET_STATUS, &cfg) == 0 && cfg.version != 0) {
+				printf("%s: format=%u flags=0x%x sector_size=%u offset=%llu size_limit=%llu\n",
+				       path, cfg.format, cfg.flags, cfg.sector_size,
+				       (unsigned long long)cfg.offset,
+				       (unsigned long long)cfg.size_limit);
 			}
 			close(fd);
 		}
-		if (find) {
-			fprintf(stderr, "vdlosetup: no free vdloop device found\n");
-			return 1;
-		}
+		closedir(d);
 		return 0;
 	}
 
@@ -164,7 +185,7 @@ int main(int argc, char **argv)
 	}
 
 	const char *dev_path = argv[optind++];
-	int dev_fd = open(dev_path, O_RDWR);
+	int dev_fd = open(dev_path, status ? O_RDONLY : O_RDWR);
 	if (dev_fd < 0) {
 		perror("open device");
 		return 1;
