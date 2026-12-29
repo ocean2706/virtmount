@@ -35,7 +35,7 @@ static int vmdk_open(struct vdloop_device *lo, struct file *file, u64 *virtual_s
 		return -ENOMEM;
 
 	n = kernel_read(file, &st->magic, sizeof(st->magic), &pos);
-	if (n != sizeof(st->magic) || be32_to_cpu(st->magic) != VMDK4_MAGIC) {
+	if (n != sizeof(st->magic) || le32_to_cpu(st->magic) != VMDK4_MAGIC) {
 		kfree(st);
 		return -EINVAL;
 	}
@@ -112,7 +112,7 @@ static int vmdk_lookup_grain(struct file *file, struct vdloop_vmdk_state *st,
 
 	*grain_sector = le32_to_cpu(gte);
 	if (*grain_sector == 0 && alloc) {
-		loff_t eof = round_up(i_size_read(file_inode(file)), 512);
+		loff_t eof = round_up(i_size_read(file_inode(file)), (loff_t)st->grain_bytes);
 		u32 new_sec = (u32)(eof >> 9);
 		__le32 le_sec = cpu_to_le32(new_sec);
 
