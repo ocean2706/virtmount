@@ -110,12 +110,15 @@ static void usage(const char *prog)
 {
 	fprintf(stderr,
 		"Usage:\n"
-		"  %s create    <image.vdsk> <size_bytes>\n"
-		"  %s info      <image.vdsk>\n"
-		"  %s dm-create <dm_name> <backing_dev> <sectors> [offset_sectors]\n"
-		"  %s dm-remove <dm_name>\n"
+		"  %s create       <image.vdsk> <size_bytes>\n"
+		"  %s create-delta <parent.vdsk> <delta.vdsk>\n"
+		"  %s add-extent   <delta.vdsk> <virt_off> <phys_off> <len> <state>\n"
+		"  %s list-extents <delta.vdsk>\n"
+		"  %s info         <image.vdsk>\n"
+		"  %s dm-create    <dm_name> <backing_dev> <sectors> [offset_sectors]\n"
+		"  %s dm-remove    <dm_name>\n"
 		"  %s -V | --version\n",
-		prog, prog, prog, prog, prog);
+		prog, prog, prog, prog, prog, prog, prog, prog);
 }
 
 int main(int argc, char **argv)
@@ -165,6 +168,152 @@ int main(int argc, char **argv)
 		close(fd);
 		printf("Created VDSK v1 %s (virtual_size=%llu payload_offset=%u)\n",
 		       argv[2], (unsigned long long)vsize, VDSK_DEFAULT_ALIGN);
+		return 0;
+	}
+
+	if (strcmp(argv[1], "create-delta") == 0 && argc == 4) {
+		struct vdsk_header_v1 phdr, dhdr;
+		int pfd, dfd;
+
+		pfd = open(argv[2], O_RDONLY);
+		if (pfd < 0) {
+			perror(argv[2]);
+			return 1;
+		}
+		if (read_full(pfd, &phdr, sizeof(phdr)) < 0) {
+			perror("read parent");
+			close(pfd);
+			return 1;
+		}
+		close(pfd);
+		if (memcmp(phdr.magic, VDSK_MAGIC_STR, VDSK_MAGIC_LEN) != 0 ||
+		    le32toh(phdr.version) != VDSK_VERSION_1) {
+			fprintf(stderr, "Invalid parent VDSK: %s\n", argv[2]);
+			return 1;
+		}
+
+		memset(&dhdr, 0, sizeof(dhdr));
+		memcpy(dhdr.magic, VDSK_MAGIC_STR, VDSK_MAGIC_LEN);
+		dhdr.version = htole32(VDSK_VERSION_1);
+		dhdr.header_size = htole32(VDSK_HEADER_SIZE);
+		dhdr.image_type = htole32(VDSK_TYPE_DELTA);
+		dhdr.payload_offset = htole64(VDSK_DEFAULT_ALIGN);
+		dhdr.virtual_size = phdr.virtual_size;
+		dhdr.sector_size = phdr.sector_size;
+		dhdr.flags = htole64(VDSK_FLAG_THIN | VDSK_FLAG_ALIGNED_PAYLOAD);
+		memcpy(dhdr.parent_uuid, phdr.image_uuid, VDSK_UUID_LEN);
+		dhdr.index_offset = htole64(VDSK_HEADER_SIZE);
+		dhdr.index_entries = 0;
+		dhdr.header_crc32c = htole32(crc32c_sw(&dhdr, VDSK_CRC_SPAN_BYTES));
+
+		dfd = open(argv[3], O_WRONLY | O_CREAT | O_EXCL, 0644);
+		if (dfd < 0) {
+			perror(argv[3]);
+			return 1;
+		}
+		if (write_full(dfd, &dhdr, sizeof(dhdr)) < 0 ||
+		    ftruncate(dfd, VDSK_DEFAULT_ALIGN) < 0 ||
+		    fdatasync(dfd) < 0) {
+			perror("write/fdatasync delta");
+			close(dfd);
+			return 1;
+		}
+		close(dfd);
+		printf("Created DELTA VDSK %s (parent=%s)\n", argv[3], argv[2]);
+		return 0;
+	}
+
+	if (strcmp(argv[1], "add-extent") == 0 && argc == 7) {
+		struct vdsk_header_v1 hdr;
+		struct vdsk_extent_entry_v1 ext;
+		uint64_t idx_off, cnt;
+		int fd = open(argv[2], O_RDWR);
+
+		if (fd < 0) {
+			perror(argv[2]);
+			return 1;
+		}
+		if (read_full(fd, &hdr, sizeof(hdr)) < 0) {
+			perror("read");
+			close(fd);
+			return 1;
+		}
+		if (le32toh(hdr.image_type) != VDSK_TYPE_DELTA) {
+			fprintf(stderr, "Not a DELTA VDSK: %s\n", argv[2]);
+			close(fd);
+			return 1;
+		}
+		idx_off = le64toh(hdr.index_offset);
+		cnt = le64toh(hdr.index_entries);
+		if (idx_off + (cnt + 1) * sizeof(ext) > le64toh(hdr.payload_offset)) {
+			fprintf(stderr, "Extent table full\n");
+			close(fd);
+			return 1;
+		}
+
+		memset(&ext, 0, sizeof(ext));
+		ext.virt_offset = htole64(parse_u64(argv[3], "virt_off"));
+		ext.phys_offset = htole64(parse_u64(argv[4], "phys_off"));
+		ext.length = htole64(parse_u64(argv[5], "len"));
+		ext.state = htole32((uint32_t)parse_u64(argv[6], "state"));
+
+		if (lseek(fd, (off_t)(idx_off + cnt * sizeof(ext)), SEEK_SET) < 0 ||
+		    write_full(fd, &ext, sizeof(ext)) < 0) {
+			perror("write extent");
+			close(fd);
+			return 1;
+		}
+		hdr.index_entries = htole64(cnt + 1);
+		hdr.header_crc32c = 0;
+		hdr.header_crc32c = htole32(crc32c_sw(&hdr, VDSK_CRC_SPAN_BYTES));
+		if (lseek(fd, 0, SEEK_SET) < 0 ||
+		    write_full(fd, &hdr, sizeof(hdr)) < 0 ||
+		    fdatasync(fd) < 0) {
+			perror("update header");
+			close(fd);
+			return 1;
+		}
+		close(fd);
+		printf("Added extent #%llu to %s\n", (unsigned long long)cnt, argv[2]);
+		return 0;
+	}
+
+	if (strcmp(argv[1], "list-extents") == 0 && argc == 3) {
+		struct vdsk_header_v1 hdr;
+		struct vdsk_extent_entry_v1 ext;
+		uint64_t idx_off, cnt, i;
+		int fd = open(argv[2], O_RDONLY);
+
+		if (fd < 0) {
+			perror(argv[2]);
+			return 1;
+		}
+		if (read_full(fd, &hdr, sizeof(hdr)) < 0) {
+			perror("read");
+			close(fd);
+			return 1;
+		}
+		idx_off = le64toh(hdr.index_offset);
+		cnt = le64toh(hdr.index_entries);
+		if (lseek(fd, (off_t)idx_off, SEEK_SET) < 0) {
+			perror("lseek");
+			close(fd);
+			return 1;
+		}
+		for (i = 0; i < cnt; i++) {
+			if (read_full(fd, &ext, sizeof(ext)) < 0) {
+				perror("read extent");
+				close(fd);
+				return 1;
+			}
+			printf("[%llu] virt=%llu phys=%llu len=%llu state=%u\n",
+			       (unsigned long long)i,
+			       (unsigned long long)le64toh(ext.virt_offset),
+			       (unsigned long long)le64toh(ext.phys_offset),
+			       (unsigned long long)le64toh(ext.length),
+			       le32toh(ext.state));
+		}
+		close(fd);
 		return 0;
 	}
 

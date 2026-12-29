@@ -62,4 +62,11 @@ grep -q '^create test_vdsk --table 0 2097152 linear /dev/loop0 8192$' "$DMSETUP_
 PATH="$TMP/bin:$PATH" "$BIN" dm-remove test_vdsk
 grep -q '^remove test_vdsk$' "$DMSETUP_LOG"
 
+# 6. DELTA extent create / add-extent / list-extents / info
+DELTA="$TMP/delta.vdsk"
+"$BIN" create-delta "$IMG" "$DELTA"
+"$BIN" add-extent "$DELTA" 0 4194304 1048576 1
+"$BIN" info "$DELTA" | grep -q 'flags=0x11'
+"$BIN" list-extents "$DELTA" | grep -q '^\[0\] virt=0 phys=4194304 len=1048576 state=1$'
+
 echo "ALL_VDSK_DM_TESTS_PASSED"
