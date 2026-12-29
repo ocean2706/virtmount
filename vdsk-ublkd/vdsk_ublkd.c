@@ -344,20 +344,177 @@ static int ublk_ctrl_cmd(int ctrl_fd, uint32_t cmd_op, struct ublksrv_ctrl_cmd *
 	return 0;
 }
 
+enum fmt_backend {
+	FMT_VDSK = 0,
+	FMT_VDI  = 1,
+	FMT_VMDK = 2,
+	FMT_VHDX = 3,
+};
+
 struct ublk_srv_state {
+	enum fmt_backend backend;
 	struct vdsk_chain_layer layers[VDSK_MAX_CHAIN_DEPTH];
 	int n_layers;
 	int readonly;
 	int dirty_set;
 	uint64_t virtual_size;
+	/* Foreign format metadata (VDI / VMDK / VHDX) */
+	int f_fd;
+	uint32_t f_block_size;
+	uint64_t f_off_data;
+	uint32_t *f_vdi_bmap;
+	uint32_t f_vdi_blocks;
+	uint64_t f_vmdk_gd_off;
+	uint32_t f_vmdk_gtes_per_gt;
+	uint64_t f_vhdx_bat_off;
 	int dev_id;
 	int ctrl_fd;
 	int char_fd;
 	pthread_mutex_t hdr_lock;
 };
 
+static int open_foreign_if_applicable(const char *path, struct ublk_srv_state *s)
+{
+	int ro = 0;
+	int fd = open(path, O_RDWR | O_NOFOLLOW);
+	if (fd < 0) {
+		fd = open(path, O_RDONLY | O_NOFOLLOW);
+		ro = 1;
+	}
+	if (fd < 0)
+		return -1;
+
+	uint8_t h[512];
+	if (pread_full(fd, h, sizeof(h), 0) != (ssize_t)sizeof(h)) {
+		close(fd);
+		return -1;
+	}
+	if (memcmp(h, VDSK_MAGIC_STR, VDSK_MAGIC_LEN) == 0) {
+		close(fd);
+		return 0; /* VDSK */
+	}
+
+	uint32_t vdi_sig;
+	memcpy(&vdi_sig, h + 0x40, 4);
+	if (le32toh(vdi_sig) == 0xbeda107fU) {
+		uint32_t off_blocks, off_data, cb_block;
+		uint64_t cb_disk;
+		memcpy(&off_blocks, h + 0x154, 4);
+		memcpy(&off_data, h + 0x158, 4);
+		memcpy(&cb_disk, h + 0x170, 8);
+		memcpy(&cb_block, h + 0x178, 4);
+		s->backend = FMT_VDI;
+		s->f_fd = fd;
+		s->readonly = ro;
+		s->virtual_size = le64toh(cb_disk);
+		s->f_block_size = le32toh(cb_block);
+		if (s->f_block_size == 0) { close(fd); return -1; }
+		s->f_off_data = le32toh(off_data);
+		uint64_t blocks64 = s->virtual_size / s->f_block_size;
+		if (blocks64 > (UINT32_MAX / 4U)) { close(fd); return -1; }
+		s->f_vdi_blocks = (uint32_t)blocks64;
+		s->f_vdi_bmap = calloc(s->f_vdi_blocks, sizeof(uint32_t));
+		if (!s->f_vdi_bmap ||
+		    pread_full(fd, s->f_vdi_bmap, s->f_vdi_blocks * 4U,
+			       (off_t)le32toh(off_blocks)) < 0) {
+			free(s->f_vdi_bmap);
+			close(fd);
+			return -1;
+		}
+		return 1;
+	}
+	if (memcmp(h, "KDMV", 4) == 0) {
+		uint64_t cap, grain_sec, gd_sec;
+		uint32_t gtes;
+		memcpy(&cap, h + 0x0c, 8);
+		memcpy(&grain_sec, h + 0x14, 8);
+		memcpy(&gtes, h + 0x34, 4);
+		memcpy(&gd_sec, h + 0x38, 8);
+		uint64_t gsec64 = le64toh(grain_sec);
+		if (gsec64 == 0 || gsec64 > (UINT32_MAX / 512ULL)) { close(fd); return -1; }
+		s->backend = FMT_VMDK;
+		s->f_fd = fd;
+		s->readonly = ro;
+		s->virtual_size = le64toh(cap) * 512ULL;
+		s->f_block_size = (uint32_t)(gsec64 * 512ULL);
+		s->f_vmdk_gtes_per_gt = le32toh(gtes);
+		s->f_vmdk_gd_off = le64toh(gd_sec) * 512ULL;
+		return 1;
+	}
+	if (memcmp(h, "vhdxfile", 8) == 0) {
+		s->backend = FMT_VHDX;
+		s->f_fd = fd;
+		s->f_block_size = 32U * 1024U * 1024U;
+		struct stat st;
+		if (fstat(fd, &st) < 0) { close(fd); return -1; }
+		s->virtual_size = (uint64_t)st.st_size;
+		s->readonly = 1;
+		return 1;
+	}
+	close(fd);
+	return -1;
+}
+
+static int foreign_rw(struct ublk_srv_state *s, int is_write, uint64_t off,
+		      uint8_t *buf, uint32_t len)
+{
+	if (s->backend == FMT_VDI) {
+		if (s->f_block_size == 0) return -EIO;
+		uint32_t blk = (uint32_t)(off / s->f_block_size);
+		uint32_t boff = (uint32_t)(off % s->f_block_size);
+		if (blk >= s->f_vdi_blocks) return -EIO;
+		uint32_t idx = le32toh(s->f_vdi_bmap[blk]);
+		if (idx >= 0xfffffffeU) {
+			if (is_write) return -EIO;
+			memset(buf, 0, len);
+			return (int)len;
+		}
+		off_t foff = (off_t)(s->f_off_data + (uint64_t)idx * s->f_block_size + boff);
+		if (is_write)
+			return pwrite_full(s->f_fd, buf, len, foff) < 0 ? -EIO : (int)len;
+		ssize_t r = pread_full(s->f_fd, buf, len, foff);
+		if (r < 0) return -EIO;
+		if ((uint32_t)r < len) memset(buf + r, 0, len - (uint32_t)r);
+		return (int)len;
+	}
+	if (s->backend == FMT_VMDK) {
+		if (s->f_block_size == 0 || s->f_vmdk_gtes_per_gt == 0) return -EIO;
+		uint32_t grain = (uint32_t)(off / s->f_block_size);
+		uint32_t goff = (uint32_t)(off % s->f_block_size);
+		uint32_t gd_idx = grain / s->f_vmdk_gtes_per_gt;
+		uint32_t gt_idx = grain % s->f_vmdk_gtes_per_gt;
+		uint32_t gt_sec = 0, g_sec = 0;
+		if (pread_full(s->f_fd, &gt_sec, 4, (off_t)(s->f_vmdk_gd_off + (uint64_t)gd_idx * 4ULL)) != 4)
+			return -EIO;
+		gt_sec = le32toh(gt_sec);
+		if (gt_sec == 0) {
+			if (is_write) return -EIO;
+			memset(buf, 0, len);
+			return (int)len;
+		}
+		if (pread_full(s->f_fd, &g_sec, 4, (off_t)((uint64_t)gt_sec * 512ULL + (uint64_t)gt_idx * 4ULL)) != 4)
+			return -EIO;
+		g_sec = le32toh(g_sec);
+		if (g_sec == 0) {
+			if (is_write) return -EIO;
+			memset(buf, 0, len);
+			return (int)len;
+		}
+		off_t foff = (off_t)((uint64_t)g_sec * 512ULL + goff);
+		if (is_write)
+			return pwrite_full(s->f_fd, buf, len, foff) < 0 ? -EIO : (int)len;
+		ssize_t r = pread_full(s->f_fd, buf, len, foff);
+		if (r < 0) return -EIO;
+		if ((uint32_t)r < len) memset(buf + r, 0, len - (uint32_t)r);
+		return (int)len;
+	}
+	return -EIO;
+}
+
 static void mark_dirty(struct ublk_srv_state *s)
 {
+	if (s->backend != FMT_VDSK)
+		return;
 	pthread_mutex_lock(&s->hdr_lock);
 	if (!s->dirty_set && !s->readonly) {
 		s->layers[0].hdr.flags = htole64(le64toh(s->layers[0].hdr.flags) | VDSK_FLAG_DIRTY);
@@ -378,25 +535,34 @@ static int handle_ublk_io(struct ublk_srv_state *s, const struct ublksrv_io_desc
 	switch (op) {
 	case UBLK_IO_OP_READ:
 		if (off + len > s->virtual_size) return -EIO;
+		if (s->backend != FMT_VDSK)
+			return foreign_rw(s, 0, off, buf, len);
 		chain_read_slice(s->layers, s->n_layers, off, buf, len);
 		return (int)len;
 	case UBLK_IO_OP_WRITE:
-		if (s->readonly || off + len > s->virtual_size ||
-		    le32toh(s->layers[0].hdr.image_type) != VDSK_TYPE_BASE)
+		if (s->readonly || off + len > s->virtual_size)
+			return -EIO;
+		if (s->backend != FMT_VDSK)
+			return foreign_rw(s, 1, off, buf, len);
+		if (le32toh(s->layers[0].hdr.image_type) != VDSK_TYPE_BASE)
 			return -EIO;
 		mark_dirty(s);
 		if (pwrite_full(s->layers[0].fd, buf, len,
 				(off_t)(le64toh(s->layers[0].hdr.payload_offset) + off)) < 0)
 			return -EIO;
 		return (int)len;
-	case UBLK_IO_OP_FLUSH:
-		if (!s->readonly && fdatasync(s->layers[0].fd) < 0)
+	case UBLK_IO_OP_FLUSH: {
+		int ffd = (s->backend == FMT_VDSK) ? s->layers[0].fd : s->f_fd;
+		if (!s->readonly && ffd >= 0 && fdatasync(ffd) < 0)
 			return -EIO;
 		return 0;
+	}
 	case UBLK_IO_OP_DISCARD:
 	case UBLK_IO_OP_WRITE_ZEROES:
-		if (s->readonly || off + len > s->virtual_size)
+		if (s->readonly || off > s->virtual_size || len > s->virtual_size - off)
 			return -EIO;
+		if (s->backend != FMT_VDSK)
+			return -EOPNOTSUPP;
 		if (le32toh(s->layers[0].hdr.image_type) == VDSK_TYPE_BASE) {
 			uint64_t poff = le64toh(s->layers[0].hdr.payload_offset);
 			mark_dirty(s);
@@ -487,7 +653,7 @@ int main(int argc, char **argv)
 		close(cfd);
 		return rc < 0 ? 1 : 0;
 	}
-	if (argc < 3 || strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0) {
+	if (argc < 2 || strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0) {
 		fprintf(stderr, "Usage:\n"
 				"  %s <leaf_or_base.vdsk> [parent1.vdsk ...] [--id N]\n"
 				"  %s del <dev_id>\n"
@@ -509,17 +675,24 @@ int main(int argc, char **argv)
 		n_paths -= 2;
 	}
 	s.n_layers = n_paths;
-	if (chain_load((const char *const *)&argv[1], s.n_layers, 1, s.layers) < 0)
+	s.f_fd = -1;
+	int f_rc = (n_paths == 1) ? open_foreign_if_applicable(argv[1], &s) : 0;
+	if (f_rc < 0)
 		return 1;
-
-	s.virtual_size = le64toh(s.layers[0].hdr.virtual_size);
-	s.readonly = (le64toh(s.layers[0].hdr.flags) & VDSK_FLAG_READONLY) ||
-		     (le32toh(s.layers[0].hdr.image_type) == VDSK_TYPE_DELTA);
+	if (f_rc == 0) {
+		if (chain_load((const char *const *)&argv[1], s.n_layers, 1, s.layers) < 0)
+			return 1;
+		s.virtual_size = le64toh(s.layers[0].hdr.virtual_size);
+		s.readonly = (le64toh(s.layers[0].hdr.flags) & VDSK_FLAG_READONLY) ||
+			     (le32toh(s.layers[0].hdr.image_type) == VDSK_TYPE_DELTA);
+	}
 
 	s.ctrl_fd = open(UBLK_CTRL_DEV, O_RDWR);
 	if (s.ctrl_fd < 0) {
 		perror(UBLK_CTRL_DEV);
-		chain_free(s.layers, s.n_layers);
+		if (s.f_fd >= 0) close(s.f_fd);
+	free(s.f_vdi_bmap);
+	chain_free(s.layers, s.n_layers);
 		return 1;
 	}
 
@@ -540,7 +713,9 @@ int main(int argc, char **argv)
 	if (ublk_ctrl_cmd(s.ctrl_fd, UBLK_U_CMD_ADD_DEV, &add_cmd) < 0) {
 		perror("UBLK_CMD_ADD_DEV");
 		close(s.ctrl_fd);
-		chain_free(s.layers, s.n_layers);
+		if (s.f_fd >= 0) close(s.f_fd);
+	free(s.f_vdi_bmap);
+	chain_free(s.layers, s.n_layers);
 		return 1;
 	}
 	s.dev_id = (int)info.dev_id;
@@ -673,7 +848,7 @@ int main(int argc, char **argv)
 
 out_del:
 	pthread_mutex_lock(&s.hdr_lock);
-	if (s.dirty_set && !s.readonly) {
+	if (s.backend == FMT_VDSK && s.dirty_set && !s.readonly) {
 		s.layers[0].hdr.flags = htole64(le64toh(s.layers[0].hdr.flags) & ~VDSK_FLAG_DIRTY);
 		(void)flush_hdr_fd(s.layers[0].fd, &s.layers[0].hdr);
 	}
@@ -688,6 +863,8 @@ out_del:
 	if (s.ctrl_fd >= 0) close(s.ctrl_fd);
 	free(io_bufs);
 	pthread_mutex_destroy(&s.hdr_lock);
+	if (s.f_fd >= 0) close(s.f_fd);
+	free(s.f_vdi_bmap);
 	chain_free(s.layers, s.n_layers);
 	return 0;
 }

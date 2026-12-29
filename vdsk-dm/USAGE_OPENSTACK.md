@@ -21,3 +21,5 @@ LOOP=$(sudo losetup -f --show /var/lib/cinder/volumes/vol1.vdsk)
 SECTORS=$(($(./vdsk-dm info /var/lib/cinder/volumes/vol1.vdsk | sed -n 's/.*virtual_size=\([0-9]*\).*/\1/p') / 512))
 sudo ./vdsk-dm dm-create cinder_vol1 "$LOOP" "$SECTORS"
 ```
+
+*(For `.vdi`, `.vmdk`, or `.vhdx` images, convert to raw via `qemu-img convert -O raw` before `openstack image create` or importing into `.vdsk`.)*

@@ -61,3 +61,13 @@ qemu-system-x86_64 -m 1G -enable-kvm \
   -chardev socket,id=char0,path=/tmp/vdsk.sock \
   -device vhost-user-blk-pci,chardev=char0,id=blk0
 ```
+
+## 6. Using `.vdi`, `.vmdk`, and `.vhdx` Images
+
+Convert existing `.vdi`, `.vmdk`, or `.vhdx` images into `.vdsk` (or mount directly with `vdloop.ko`):
+
+```bash
+qemu-img convert -O raw disk.vdi disk.raw   # works for .vdi, .vmdk, .vhdx
+./vdsk-dm/vdsk-dm create disk.vdsk "$(stat -c %s disk.raw)"
+dd if=disk.raw of=disk.vdsk bs=4M seek=1 conv=notrunc
+```

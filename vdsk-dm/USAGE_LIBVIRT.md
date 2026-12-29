@@ -28,3 +28,5 @@ sudo ./vdsk-dm dm-remove libvirt_vm1
 sudo losetup -d "$LOOP"
 ./vdsk-dm compact /var/lib/libvirt/images/vm1.vdsk   # optional offline du == ls
 ```
+
+*(For `.vdi`, `.vmdk`, or `.vhdx` sources, convert to raw with `qemu-img convert -O raw` and write at `4 MiB` offset into a `.vdsk` container, or attach directly via `vdloop.ko`.)*

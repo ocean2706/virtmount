@@ -29,4 +29,4 @@ modprobe ublk_drv
 # Exposes /dev/ublkb0 (supports host mount, dmsetup, or qm set 100 --scsi0 /dev/ublkb0,discard=on)
 ```
 
-*(Note: Proxmox `pvesm` has no built-in `.vdsk` plugin; use `vdsk-ublkd` via a `systemd` unit or `PVE::Storage::Custom::*` hook, and run `dmsetup remove` / `vdsk-ublkd del <id>` on teardown.)*
+*(Note: Proxmox `pvesm` has no built-in `.vdsk` plugin; use `vdsk-ublkd` via a `systemd` unit or `PVE::Storage::Custom::*` hook, and run `dmsetup remove` / `vdsk-ublkd del <id>` on teardown. For `.vdi`, `.vmdk`, or `.vhdx` sources, convert to raw via `qemu-img convert -O raw` or attach via `vdloop.ko`.)*
