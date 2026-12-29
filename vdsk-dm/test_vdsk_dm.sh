@@ -62,14 +62,22 @@ grep -q '^create test_vdsk --table 0 2097152 linear /dev/loop0 8192$' "$DMSETUP_
 PATH="$TMP/bin:$PATH" "$BIN" dm-remove test_vdsk
 grep -q '^remove test_vdsk$' "$DMSETUP_LOG"
 
-# 6. DELTA extent create / add-extent / list-extents / info
+# 6. DELTA extent create / verify-chain / add-extent / list-extents / resolve / compact
 DELTA="$TMP/delta.vdsk"
 "$BIN" create-delta "$IMG" "$DELTA"
+"$BIN" verify-chain "$DELTA" "$IMG"
 "$BIN" add-extent "$DELTA" 0 4194304 1048576 1
 "$BIN" info "$DELTA" | grep -q 'flags=0x19'
 "$BIN" list-extents "$DELTA" | grep -q '^\[0\] virt=0 phys=4194304 len=1048576 state=1$'
+"$BIN" resolve "$DELTA" 0 1048576 | grep -q '^delta:DATA$'
+"$BIN" resolve "$DELTA" 2097152 1048576 | grep -q '^parent$'
 ! "$BIN" add-extent "$DELTA" 524288 5242880 1048576 1 2>/dev/null
 ! "$BIN" add-extent "$DELTA" 1048576 0 1048576 1 2>/dev/null
 ! "$BIN" add-extent "$DELTA" 1048576 5242880 1048576 9 2>/dev/null
+
+# 7. compact sets VDSK_FLAG_PACKED (0x20)
+COMPACT="$TMP/compact.vdsk"
+"$BIN" compact "$IMG" "$COMPACT"
+"$BIN" info "$COMPACT" | grep -q 'flags=0x31'
 
 echo "ALL_VDSK_DM_TESTS_PASSED"

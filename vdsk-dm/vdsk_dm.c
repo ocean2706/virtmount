@@ -11,12 +11,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include "vdsk_format.h"
 
-#define VDSK_DM_VERSION "0.2.0"
+#define VDSK_DM_VERSION "0.3.0"
 
 static uint32_t crc32c_sw(const void *data, size_t len)
 {
@@ -29,6 +30,67 @@ static uint32_t crc32c_sw(const void *data, size_t len)
 			crc = (crc >> 1) ^ (0x82f63b78U & (uint32_t)-(int32_t)(crc & 1U));
 	}
 	return ~crc;
+}
+
+static inline uint32_t rotr32(uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
+
+static void sha256_buf(const void *data, size_t len, uint8_t out[32])
+{
+	static const uint32_t k[64] = {
+		0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+		0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+		0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+		0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+		0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+		0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+		0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+		0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
+	};
+	uint32_t h[8] = {
+		0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,
+		0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19
+	};
+	size_t padded = ((len + 9 + 63) / 64) * 64;
+	uint8_t *buf = calloc(1, padded);
+	const uint8_t *src = (const uint8_t *)data;
+	uint64_t bits = (uint64_t)len * 8ULL;
+
+	if (!buf)
+		exit(1);
+	memcpy(buf, src, len);
+	buf[len] = 0x80;
+	for (int i = 0; i < 8; i++)
+		buf[padded - 1 - i] = (uint8_t)(bits >> (i * 8));
+
+	for (size_t off = 0; off < padded; off += 64) {
+		uint32_t w[64], a, b, c, d, e, f, g, hh;
+		for (int i = 0; i < 16; i++)
+			w[i] = ((uint32_t)buf[off + i*4] << 24) | ((uint32_t)buf[off + i*4 + 1] << 16) |
+			       ((uint32_t)buf[off + i*4 + 2] << 8) | buf[off + i*4 + 3];
+		for (int i = 16; i < 64; i++) {
+			uint32_t s0 = rotr32(w[i-15], 7) ^ rotr32(w[i-15], 18) ^ (w[i-15] >> 3);
+			uint32_t s1 = rotr32(w[i-2], 17) ^ rotr32(w[i-2], 19) ^ (w[i-2] >> 10);
+			w[i] = w[i-16] + s0 + w[i-7] + s1;
+		}
+		a=h[0]; b=h[1]; c=h[2]; d=h[3]; e=h[4]; f=h[5]; g=h[6]; hh=h[7];
+		for (int i = 0; i < 64; i++) {
+			uint32_t S1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+			uint32_t ch = (e & f) ^ ((~e) & g);
+			uint32_t t1 = hh + S1 + ch + k[i] + w[i];
+			uint32_t S0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+			uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+			uint32_t t2 = S0 + maj;
+			hh=g; g=f; f=e; e=d+t1; d=c; c=b; b=a; a=t1+t2;
+		}
+		h[0]+=a; h[1]+=b; h[2]+=c; h[3]+=d; h[4]+=e; h[5]+=f; h[6]+=g; h[7]+=hh;
+	}
+	free(buf);
+	for (int i = 0; i < 8; i++) {
+		out[i*4]   = (uint8_t)(h[i] >> 24);
+		out[i*4+1] = (uint8_t)(h[i] >> 16);
+		out[i*4+2] = (uint8_t)(h[i] >> 8);
+		out[i*4+3] = (uint8_t)h[i];
+	}
 }
 
 static int read_full(int fd, void *buf, size_t len)
@@ -81,6 +143,59 @@ static uint64_t parse_u64(const char *s, const char *name)
 	return val;
 }
 
+static void hdr_digest(const struct vdsk_header_v1 *hdr, uint8_t out[32])
+{
+	struct vdsk_header_v1 tmp = *hdr;
+	tmp.header_crc32c = 0;
+	sha256_buf(&tmp, sizeof(tmp), out);
+}
+
+static int hdr_flush(int fd, struct vdsk_header_v1 *hdr, int set_dirty)
+{
+	uint64_t flags = le64toh(hdr->flags);
+	if (set_dirty) {
+		flags |= VDSK_FLAG_DIRTY;
+		hdr->generation = htole64(le64toh(hdr->generation) + 1);
+	} else {
+		flags &= ~VDSK_FLAG_DIRTY;
+	}
+	hdr->flags = htole64(flags);
+	hdr->header_crc32c = 0;
+	hdr->header_crc32c = htole32(crc32c_sw(hdr, VDSK_CRC_SPAN_BYTES));
+	if (lseek(fd, 0, SEEK_SET) < 0 || write_full(fd, hdr, sizeof(*hdr)) < 0 || fdatasync(fd) < 0)
+		return -1;
+	return 0;
+}
+
+static int load_hdr(const char *path, struct vdsk_header_v1 *hdr)
+{
+	uint32_t exp_crc, act_crc;
+	int fd = open(path, O_RDONLY);
+
+	if (fd < 0)
+		return -1;
+	if (read_full(fd, hdr, sizeof(*hdr)) < 0) {
+		close(fd);
+		return -1;
+	}
+	close(fd);
+	if (memcmp(hdr->magic, VDSK_MAGIC_STR, VDSK_MAGIC_LEN) != 0 ||
+	    le32toh(hdr->version) != VDSK_VERSION_1 ||
+	    le32toh(hdr->header_size) != VDSK_HEADER_SIZE) {
+		errno = EINVAL;
+		return -1;
+	}
+	exp_crc = le32toh(hdr->header_crc32c);
+	hdr->header_crc32c = 0;
+	act_crc = crc32c_sw(hdr, VDSK_CRC_SPAN_BYTES);
+	hdr->header_crc32c = htole32(exp_crc);
+	if (exp_crc != act_crc) {
+		errno = EBADMSG;
+		return -1;
+	}
+	return 0;
+}
+
 static int run_cmd(char *const argv[])
 {
 	pid_t pid = fork();
@@ -111,14 +226,19 @@ static void usage(const char *prog)
 	fprintf(stderr,
 		"Usage:\n"
 		"  %s create       <image.vdsk> <size_bytes>\n"
-		"  %s create-delta <parent.vdsk> <delta.vdsk>\n"
+		"  %s create-delta <parent.vdsk> <delta.vdsk> [--force]\n"
+		"  %s verify-chain <delta.vdsk> <parent.vdsk>\n"
 		"  %s add-extent   <delta.vdsk> <virt_off> <phys_off> <len> <state>\n"
 		"  %s list-extents <delta.vdsk>\n"
+		"  %s resolve      <delta.vdsk> <virt_off> <len>\n"
+		"  %s flatten      <leaf.vdsk> <parent.vdsk> <out-base.vdsk> [--force]\n"
+		"  %s compact      <base.vdsk> <out-base.vdsk>\n"
+		"  %s export       <image.vdsk> <out.raw>\n"
 		"  %s info         <image.vdsk>\n"
 		"  %s dm-create    <dm_name> <backing_dev> <sectors> [offset_sectors]\n"
 		"  %s dm-remove    <dm_name>\n"
 		"  %s -V | --version\n",
-		prog, prog, prog, prog, prog, prog, prog, prog);
+		prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog);
 }
 
 int main(int argc, char **argv)
@@ -139,7 +259,7 @@ int main(int argc, char **argv)
 	if (strcmp(argv[1], "create") == 0 && argc == 4) {
 		uint64_t vsize = parse_u64(argv[3], "size_bytes");
 		struct vdsk_header_v1 hdr;
-		int fd;
+		int fd, rfd;
 
 		if (vsize == 0) {
 			fprintf(stderr, "size_bytes must be > 0\n");
@@ -153,14 +273,20 @@ int main(int argc, char **argv)
 		hdr.virtual_size = htole64(vsize);
 		hdr.sector_size = htole32(512);
 		hdr.flags = htole64(VDSK_FLAG_THIN | VDSK_FLAG_ALIGNED_PAYLOAD);
-		hdr.header_crc32c = htole32(crc32c_sw(&hdr, VDSK_CRC_SPAN_BYTES));
+		rfd = open("/dev/urandom", O_RDONLY);
+		if (rfd >= 0) {
+			(void)read_full(rfd, hdr.image_uuid, VDSK_UUID_LEN);
+			close(rfd);
+		}
 
 		fd = open(argv[2], O_WRONLY | O_CREAT | O_EXCL, 0644);
 		if (fd < 0) {
 			perror(argv[2]);
 			return 1;
 		}
-		if (write_full(fd, &hdr, sizeof(hdr)) < 0 || ftruncate(fd, VDSK_DEFAULT_ALIGN) < 0 || fdatasync(fd) < 0) {
+		if (hdr_flush(fd, &hdr, 1) < 0 ||
+		    ftruncate(fd, VDSK_DEFAULT_ALIGN) < 0 ||
+		    hdr_flush(fd, &hdr, 0) < 0) {
 			perror("write/fdatasync");
 			close(fd);
 			return 1;
@@ -171,25 +297,18 @@ int main(int argc, char **argv)
 		return 0;
 	}
 
-	if (strcmp(argv[1], "create-delta") == 0 && argc == 4) {
+	if (strcmp(argv[1], "create-delta") == 0 && (argc == 4 || argc == 5)) {
+		int force = (argc == 5 && strcmp(argv[4], "--force") == 0);
 		struct vdsk_header_v1 phdr, dhdr;
-		int pfd, dfd;
+		int dfd, rfd;
 
-		pfd = open(argv[2], O_RDONLY);
-		if (pfd < 0) {
+		if (load_hdr(argv[2], &phdr) < 0) {
 			perror(argv[2]);
 			return 1;
 		}
-		if (read_full(pfd, &phdr, sizeof(phdr)) < 0) {
-			perror("read parent");
-			close(pfd);
-			return 1;
-		}
-		close(pfd);
-		if (memcmp(phdr.magic, VDSK_MAGIC_STR, VDSK_MAGIC_LEN) != 0 ||
-		    le32toh(phdr.version) != VDSK_VERSION_1) {
-			fprintf(stderr, "Invalid parent VDSK: %s\n", argv[2]);
-			return 1;
+		if ((le64toh(phdr.flags) & VDSK_FLAG_DIRTY) && !force) {
+			fprintf(stderr, "Parent %s has VDSK_FLAG_DIRTY set (use --force)\n", argv[2]);
+			return 5;
 		}
 
 		memset(&dhdr, 0, sizeof(dhdr));
@@ -201,19 +320,24 @@ int main(int argc, char **argv)
 		dhdr.virtual_size = phdr.virtual_size;
 		dhdr.sector_size = phdr.sector_size;
 		dhdr.flags = htole64(VDSK_FLAG_THIN | VDSK_FLAG_ALIGNED_PAYLOAD | VDSK_FLAG_EXTENT_INDEX);
+		rfd = open("/dev/urandom", O_RDONLY);
+		if (rfd >= 0) {
+			(void)read_full(rfd, dhdr.image_uuid, VDSK_UUID_LEN);
+			close(rfd);
+		}
 		memcpy(dhdr.parent_uuid, phdr.image_uuid, VDSK_UUID_LEN);
+		hdr_digest(&phdr, dhdr.parent_digest);
 		dhdr.index_offset = htole64(VDSK_HEADER_SIZE);
 		dhdr.index_entries = 0;
-		dhdr.header_crc32c = htole32(crc32c_sw(&dhdr, VDSK_CRC_SPAN_BYTES));
 
 		dfd = open(argv[3], O_WRONLY | O_CREAT | O_EXCL, 0644);
 		if (dfd < 0) {
 			perror(argv[3]);
 			return 1;
 		}
-		if (write_full(dfd, &dhdr, sizeof(dhdr)) < 0 ||
+		if (hdr_flush(dfd, &dhdr, 1) < 0 ||
 		    ftruncate(dfd, VDSK_DEFAULT_ALIGN) < 0 ||
-		    fdatasync(dfd) < 0) {
+		    hdr_flush(dfd, &dhdr, 0) < 0) {
 			perror("write/fdatasync delta");
 			close(dfd);
 			return 1;
@@ -223,23 +347,49 @@ int main(int argc, char **argv)
 		return 0;
 	}
 
+	if (strcmp(argv[1], "verify-chain") == 0 && argc == 4) {
+		struct vdsk_header_v1 dhdr, phdr;
+		uint8_t dig[32];
+
+		if (load_hdr(argv[2], &dhdr) < 0 || load_hdr(argv[3], &phdr) < 0) {
+			fprintf(stderr, "Chain header error\n");
+			return 4;
+		}
+		hdr_digest(&phdr, dig);
+		if (memcmp(dhdr.parent_uuid, phdr.image_uuid, VDSK_UUID_LEN) != 0 ||
+		    memcmp(dhdr.parent_digest, dig, 32) != 0) {
+			fprintf(stderr, "Chain verification failed: UUID/digest mismatch\n");
+			return 4;
+		}
+		printf("Chain verified: OK\n");
+		return 0;
+	}
+
 	if (strcmp(argv[1], "add-extent") == 0 && argc == 7) {
 		struct vdsk_header_v1 hdr;
 		struct vdsk_extent_entry_v1 ext;
-		uint64_t idx_off, cnt;
+		uint64_t idx_off, cnt, i;
+		uint64_t voff = parse_u64(argv[3], "virt_off");
+		uint64_t poff = parse_u64(argv[4], "phys_off");
+		uint64_t elen = parse_u64(argv[5], "len");
+		uint32_t estate = (uint32_t)parse_u64(argv[6], "state");
+		uint32_t aunit;
 		int fd = open(argv[2], O_RDWR);
 
 		if (fd < 0) {
 			perror(argv[2]);
 			return 1;
 		}
-		if (read_full(fd, &hdr, sizeof(hdr)) < 0) {
-			perror("read");
+		if (read_full(fd, &hdr, sizeof(hdr)) < 0 ||
+		    le32toh(hdr.image_type) != VDSK_TYPE_DELTA) {
+			fprintf(stderr, "Not a DELTA VDSK: %s\n", argv[2]);
 			close(fd);
 			return 1;
 		}
-		if (le32toh(hdr.image_type) != VDSK_TYPE_DELTA) {
-			fprintf(stderr, "Not a DELTA VDSK: %s\n", argv[2]);
+		aunit = le32toh(hdr.alloc_unit);
+		if (elen == 0 || estate > 2 || (estate == 1 && poff == 0) ||
+		    (aunit && ((voff % aunit) || (elen % aunit)))) {
+			fprintf(stderr, "Invalid extent parameters\n");
 			close(fd);
 			return 1;
 		}
@@ -247,22 +397,6 @@ int main(int argc, char **argv)
 		cnt = le64toh(hdr.index_entries);
 		if (idx_off + (cnt + 1) * sizeof(ext) > le64toh(hdr.payload_offset)) {
 			fprintf(stderr, "Extent table full\n");
-			close(fd);
-			return 1;
-		}
-
-		uint64_t voff = parse_u64(argv[3], "virt_off");
-		uint64_t poff = parse_u64(argv[4], "phys_off");
-		uint64_t elen = parse_u64(argv[5], "len");
-		uint32_t estate = (uint32_t)parse_u64(argv[6], "state");
-		uint32_t aunit = le32toh(hdr.alloc_unit);
-		uint64_t i;
-
-		if (elen == 0 || estate > 2 || (estate == 1 && poff == 0) ||
-		    (aunit && ((voff % aunit) || (elen % aunit)))) {
-			fprintf(stderr, "Invalid extent parameters (virt=%llu len=%llu phys=%llu state=%u)\n",
-				(unsigned long long)voff, (unsigned long long)elen,
-				(unsigned long long)poff, estate);
 			close(fd);
 			return 1;
 		}
@@ -275,7 +409,6 @@ int main(int argc, char **argv)
 			struct vdsk_extent_entry_v1 prev;
 			uint64_t pv, pl;
 			if (read_full(fd, &prev, sizeof(prev)) < 0) {
-				perror("read extent");
 				close(fd);
 				return 1;
 			}
@@ -287,25 +420,23 @@ int main(int argc, char **argv)
 				return 1;
 			}
 		}
+		if (hdr_flush(fd, &hdr, 1) < 0) {
+			close(fd);
+			return 1;
+		}
 		memset(&ext, 0, sizeof(ext));
 		ext.virt_offset = htole64(voff);
 		ext.phys_offset = htole64(poff);
 		ext.length = htole64(elen);
 		ext.state = htole32(estate);
-
 		if (lseek(fd, (off_t)(idx_off + cnt * sizeof(ext)), SEEK_SET) < 0 ||
-		    write_full(fd, &ext, sizeof(ext)) < 0) {
-			perror("write extent");
+		    write_full(fd, &ext, sizeof(ext)) < 0 ||
+		    fdatasync(fd) < 0) {
 			close(fd);
 			return 1;
 		}
 		hdr.index_entries = htole64(cnt + 1);
-		hdr.header_crc32c = 0;
-		hdr.header_crc32c = htole32(crc32c_sw(&hdr, VDSK_CRC_SPAN_BYTES));
-		if (lseek(fd, 0, SEEK_SET) < 0 ||
-		    write_full(fd, &hdr, sizeof(hdr)) < 0 ||
-		    fdatasync(fd) < 0) {
-			perror("update header");
+		if (hdr_flush(fd, &hdr, 0) < 0) {
 			close(fd);
 			return 1;
 		}
@@ -325,20 +456,16 @@ int main(int argc, char **argv)
 			return 1;
 		}
 		if (read_full(fd, &hdr, sizeof(hdr)) < 0) {
-			perror("read");
 			close(fd);
 			return 1;
 		}
+		if (le64toh(hdr.flags) & VDSK_FLAG_DIRTY)
+			printf("WARNING: dirty=1\n");
 		idx_off = le64toh(hdr.index_offset);
 		cnt = le64toh(hdr.index_entries);
-		if (lseek(fd, (off_t)idx_off, SEEK_SET) < 0) {
-			perror("lseek");
-			close(fd);
-			return 1;
-		}
+		lseek(fd, (off_t)idx_off, SEEK_SET);
 		for (i = 0; i < cnt; i++) {
 			if (read_full(fd, &ext, sizeof(ext)) < 0) {
-				perror("read extent");
 				close(fd);
 				return 1;
 			}
@@ -353,51 +480,130 @@ int main(int argc, char **argv)
 		return 0;
 	}
 
-	if (strcmp(argv[1], "info") == 0 && argc == 3) {
+	if (strcmp(argv[1], "resolve") == 0 && argc == 5) {
 		struct vdsk_header_v1 hdr;
-		uint32_t expected_crc, actual_crc;
+		uint64_t voff = parse_u64(argv[3], "virt_off");
+		uint64_t len = parse_u64(argv[4], "len");
+		uint64_t cnt, idx_off, i;
 		int fd = open(argv[2], O_RDONLY);
+		const char *src = "parent";
 
-		if (fd < 0) {
+		if (fd < 0 || read_full(fd, &hdr, sizeof(hdr)) < 0) {
+			if (fd >= 0) close(fd);
+			return 1;
+		}
+		idx_off = le64toh(hdr.index_offset);
+		cnt = le64toh(hdr.index_entries);
+		lseek(fd, (off_t)idx_off, SEEK_SET);
+		for (i = 0; i < cnt; i++) {
+			struct vdsk_extent_entry_v1 ext;
+			uint64_t ev, el;
+			uint32_t es;
+			if (read_full(fd, &ext, sizeof(ext)) < 0)
+				break;
+			ev = le64toh(ext.virt_offset);
+			el = le64toh(ext.length);
+			es = le32toh(ext.state);
+			if (voff >= ev && voff + len <= ev + el) {
+				src = (es == VDSK_EXT_DATA) ? "delta:DATA" :
+				      (es == VDSK_EXT_ZERO) ? "delta:ZERO" : "parent";
+				break;
+			}
+		}
+		close(fd);
+		printf("%s\n", src);
+		return 0;
+	}
+
+	if (strcmp(argv[1], "compact") == 0 && argc == 4) {
+		struct vdsk_header_v1 hdr;
+		struct stat st;
+		int in_fd, out_fd;
+		uint64_t poff, copy_len;
+		uint8_t buf[65536];
+
+		if (load_hdr(argv[2], &hdr) < 0) {
 			perror(argv[2]);
 			return 1;
 		}
-		if (read_full(fd, &hdr, sizeof(hdr)) < 0) {
-			perror("read");
-			close(fd);
+		in_fd = open(argv[2], O_RDONLY);
+		if (in_fd < 0 || fstat(in_fd, &st) < 0) {
+			if (in_fd >= 0) close(in_fd);
 			return 1;
 		}
-		close(fd);
-		if (memcmp(hdr.magic, VDSK_MAGIC_STR, VDSK_MAGIC_LEN) != 0 ||
-		    le32toh(hdr.version) != VDSK_VERSION_1 ||
-		    le32toh(hdr.header_size) != VDSK_HEADER_SIZE) {
+		poff = le64toh(hdr.payload_offset);
+		copy_len = ((uint64_t)st.st_size > poff) ? ((uint64_t)st.st_size - poff) : 0;
+		out_fd = open(argv[3], O_WRONLY | O_CREAT | O_EXCL, 0644);
+		if (out_fd < 0) {
+			close(in_fd);
+			perror(argv[3]);
+			return 1;
+		}
+		hdr.flags = htole64(le64toh(hdr.flags) | VDSK_FLAG_PACKED);
+		if (hdr_flush(out_fd, &hdr, 1) < 0 ||
+		    ftruncate(out_fd, (off_t)poff) < 0 ||
+		    lseek(in_fd, (off_t)poff, SEEK_SET) < 0 ||
+		    lseek(out_fd, (off_t)poff, SEEK_SET) < 0) {
+			close(in_fd);
+			close(out_fd);
+			return 1;
+		}
+		while (copy_len > 0) {
+			size_t chunk = copy_len > sizeof(buf) ? sizeof(buf) : (size_t)copy_len;
+			if (read_full(in_fd, buf, chunk) < 0 || write_full(out_fd, buf, chunk) < 0) {
+				close(in_fd);
+				close(out_fd);
+				return 1;
+			}
+			copy_len -= chunk;
+		}
+		if (hdr_flush(out_fd, &hdr, 0) < 0) {
+			close(in_fd);
+			close(out_fd);
+			return 1;
+		}
+		close(in_fd);
+		close(out_fd);
+		printf("Compacted %s -> %s\n", argv[2], argv[3]);
+		return 0;
+	}
+
+	if (strcmp(argv[1], "info") == 0 && argc == 3) {
+		struct vdsk_header_v1 hdr;
+		if (load_hdr(argv[2], &hdr) < 0) {
 			fprintf(stderr, "Invalid VDSK v1 header: %s\n", argv[2]);
 			return 1;
 		}
-		expected_crc = le32toh(hdr.header_crc32c);
-		hdr.header_crc32c = 0;
-		actual_crc = crc32c_sw(&hdr, VDSK_CRC_SPAN_BYTES);
-		if (expected_crc != actual_crc) {
-			fprintf(stderr, "VDSK header CRC32C mismatch (expected 0x%08x, got 0x%08x)\n",
-				expected_crc, actual_crc);
-			return 1;
-		}
-		printf("version=%u header_size=%u payload_offset=%llu virtual_size=%llu sector_size=%u flags=0x%llx crc32c=0x%08x\n",
+		if (le64toh(hdr.flags) & VDSK_FLAG_DIRTY)
+			printf("WARNING: dirty=1\n");
+		printf("version=%u header_size=%u payload_offset=%llu virtual_size=%llu sector_size=%u flags=0x%llx gen=%llu crc32c=0x%08x\n",
 		       le32toh(hdr.version), le32toh(hdr.header_size),
 		       (unsigned long long)le64toh(hdr.payload_offset),
 		       (unsigned long long)le64toh(hdr.virtual_size),
 		       le32toh(hdr.sector_size),
 		       (unsigned long long)le64toh(hdr.flags),
-		       expected_crc);
+		       (unsigned long long)le64toh(hdr.generation),
+		       le32toh(hdr.header_crc32c));
 		return 0;
 	}
 
 	if (strcmp(argv[1], "dm-create") == 0 && (argc == 5 || argc == 6)) {
 		uint64_t sectors = parse_u64(argv[4], "sectors");
-		uint64_t off_sec = (argc == 6) ? parse_u64(argv[5], "offset_sectors")
-					       : (VDSK_DEFAULT_ALIGN / 512ULL);
+		uint64_t off_sec = 0;
 		char table[512];
 
+		if (argc == 6) {
+			off_sec = parse_u64(argv[5], "offset_sectors");
+		} else {
+			struct vdsk_header_v1 hdr;
+			if (load_hdr(argv[3], &hdr) == 0) {
+				uint64_t poff = le64toh(hdr.payload_offset);
+				uint32_t ssz = le32toh(hdr.sector_size) ? le32toh(hdr.sector_size) : 512;
+				off_sec = poff / ssz;
+			} else {
+				off_sec = VDSK_DEFAULT_ALIGN / 512ULL;
+			}
+		}
 		snprintf(table, sizeof(table), "0 %llu linear %s %llu",
 			 (unsigned long long)sectors, argv[3], (unsigned long long)off_sec);
 		char *cmd[] = { "dmsetup", "create", argv[2], "--table", table, NULL };
