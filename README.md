@@ -1,64 +1,49 @@
-# kernel-vdloop-module
+# VirtMount (`VDSK v1` / `ublk` / `vhost-user-blk`)
 
-A `/dev/loop`-like Linux kernel block driver (`vdloop`) and userland control tool (`vdlosetup`) for mounting and managing virtual disk images (`.vdi`, `.qcow2`, `.vmdk`, `.vhdx`/`.vpc`) as block devices.
+> **Deprecation Notice:** The out-of-tree kernel driver `vdloop.ko` and `vdlosetup` are **deprecated** in favor of Linux's in-tree **`ublk_drv`** (`vdsk-ublkd` / `vdublk-rust`), **`vhost-user-blk`** (`vdsk-vhost-user-blk`), and **`dm-linear`** (`vdsk-dm`).  
+> **Why:** Moving the block/format layer to userspace over `io_uring` (`ublk`) and shared-memory virtqueues (`vhost-user-blk`) eliminates out-of-tree kernel module ABI breakage, avoids kernel-panic risks on malformed images, and works out of the box on standard Linux 6.0+ kernels.
 
-## Capabilities & Goals
-- **Thin, Non-Sparse Storage:** `.vdi` images behave as compact, non-sparse files on the host (safe for `cp` and `tar` without `--sparse`).
-- **Online In-Place Compaction:** `discard`/`fstrim` marks freed blocks as `VDI_DISCARDED`, and `vdlosetup -C` (`VDLOOP_COMPACT`) relocates trailing blocks and truncates the file in-place with zero extra disk space.
-- **Native `.vd` Boot (like Windows VHDX):** Including `vdloop.ko` and `vdlosetup` in an initramfs (`dracut` / `mkinitfs`) allows attaching a `.vdi` at boot and mounting `/` directly from `/dev/vdloop0p2`.
+---
 
-## Structure
-- `include/vdloop_uapi.h` — Versioned user/kernel UAPI (`ioctl`s and structs) designed for forward compatibility.
-- `kernel/` — Out-of-tree Linux kernel module (`vdloop.ko`).
-- `tools/` — Userland `vdlosetup` utility and `vdsnapshot.c` stub.
-- `dkms.conf` — DKMS configuration for automatic rebuilds across kernel updates.
+## Architecture Overview
 
-## Build & Test (Linux 6.x / 7.x)
+| Component | Path | Purpose |
+| :--- | :--- | :--- |
+| **`vdsk-dm`** | `vdsk-dm/vdsk-dm` | `VDSK v1` container management, `du == ls` compaction, Mode 1/Mode 2 snapshots, and `dm-linear` mapping |
+| **`vdsk-ublkd`** | `vdsk-ublkd/vdsk-ublkd` | C `io_uring` `ublk` server (`/dev/ublkbN`) for `VDSK`, `VDI`, `VMDK`, and `VHDX` |
+| **`vdublk-rust`** | `vdublk-rust/target/release/vdublk-rust` | Rust `io_uring` `ublk` server (`/dev/ublkbN`) for `VDSK`, `VDI`, `VMDK`, and `VHDX` |
+| **`vdsk-vhost-user-blk`** | `vdsk-vhost-user-blk/vdsk-vhost-user-blk` | Userspace `vhost-user-blk` daemon for direct QEMU `vhost-user-blk-pci` attach |
 
-1. **Build the module and tools:**
-   ```bash
-   make
-   ```
+---
 
-2. **Load the kernel module:**
-   ```bash
-   sudo insmod kernel/vdloop.ko
-   lsmod | grep vdloop
-   # Expected: vdloop  20480  0
-   ```
+## `VDSK v1` Disk Format, Golden Images, & Snapshotting
 
-3. **Create a 1 GiB dynamic VDI test image:**
-   ```bash
-   qemu-img create -f vdi tools/test.vdi 1G
-   # Expected: Formatting 'tools/test.vdi', fmt=vdi size=1073741824 static=off
-   ```
+The `VDSK v1` format (`vdsk-specs/VDSK_SPEC.md`) uses a `4 KiB` primary header (`CRC32C` checksummed) and a `4 MiB` (`4194304`-byte) default `payload_offset`, supporting two explicit lifecycles in **`vdsk-dm`**:
 
-4. **Attach, verify capacity, list, and detach:**
-   ```bash
-   sudo ./tools/vdlosetup -v /dev/vdloop0 tools/test.vdi
-   # Expected: Attached tools/test.vdi -> /dev/vdloop0 (format=1)
+- **Mode 1 — Golden Image -> Leaf Chains (`seal-golden`, `create-delta`, `leaf-attach`, `leaf-detach`):**
+  - `vdsk-dm seal-golden <base.vdsk>` marks a verified `BASE` read-only (`VDSK_FLAG_READONLY`, `0444`).
+  - `vdsk-dm create-delta <parent.vdsk> <leaf.vdsk>` creates `DELTA` overlay chains (`parent_uuid` + SHA-256 `parent_digest` verified).
+  - Live `snap-*` operations are blocked on Mode 1 leaves and golden bases (exit `6`).
+- **Mode 2 — Live Snapshot Session + Commit (`snap-create`, `snap-revert`, `snap-commit`, `compact`):**
+  - `snap-create <base.vdsk> <snap.vdsk>` creates a `DELTA` snapshot on a writable `BASE`.
+  - `snap-revert <snap.vdsk> <base.vdsk>` restores `BASE` (bumping `generation` and rejecting stale pre-revert `snap-commit`s with exit `4`).
+  - `snap-commit <leaf_snap.vdsk> [...] <base.vdsk>` merges the snapshot chain back into `BASE` with `VDSK_FLAG_DIRTY` crash-safety.
+  - `vdsk-dm compact <base.vdsk>` performs offline staging-safe compaction (`VDSK_FLAG_PACKED = 0x20`, `du == ls`).
 
-   sudo blockdev --getsize64 /dev/vdloop0
-   # Expected: 1073741824
+---
 
-   sudo ./tools/vdlosetup -a
-   sudo ./tools/vdlosetup -C /dev/vdloop0   # online in-place compaction
-   sudo ./tools/vdlosetup -d /dev/vdloop0
-   ```
+## Migration Path (`vdloop` -> `ublk` / `vhost-user-blk`)
 
-5. **Partitioning & Formatting (GPT: EFI/FAT32 + ext4):**
-   ```bash
-   sudo sgdisk -Z /dev/vdloop0
-   sudo sgdisk -n 1:0:+100M -t 1:ef00 -c 1:"EFI" /dev/vdloop0
-   sudo sgdisk -n 2:0:0     -t 2:8300 -c 2:"Linux" /dev/vdloop0
-   sudo partprobe /dev/vdloop0
-   ls -l /dev/vdloop0*
+- **Host block device (replacing `vdlosetup`):**
+  ```bash
+  sudo modprobe ublk_drv
+  sudo ./vdsk-ublkd/vdsk-ublkd disk.vdsk --id 0   # or ./vdublk-rust/target/release/vdublk-rust
+  ```
+- **Direct QEMU attach (zero host block device):** Use `vdsk-vhost-user-blk` (`-device vhost-user-blk-pci`).
 
-   sudo mkfs.vfat -F 32 /dev/vdloop0p1
-   sudo mkfs.ext4 /dev/vdloop0p2
-   ```
+## Usage Guides
 
-6. **Unload the module:**
-   ```bash
-   sudo rmmod vdloop
-   ```
+- [QEMU Usage](vdsk-dm/QEMU_USAGE.md)
+- [Proxmox VE Usage](vdsk-dm/USAGE_PROXMOX.md)
+- [Libvirt / `virsh` Usage](vdsk-dm/USAGE_LIBVIRT.md)
+- [OpenStack / CloudStack Usage](vdsk-dm/USAGE_OPENSTACK.md)
