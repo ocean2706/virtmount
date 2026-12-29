@@ -50,8 +50,12 @@ int vdloop_kread_full(struct file *file, void *buf, size_t len, loff_t pos)
 
 	while (done < len) {
 		ssize_t n = kernel_read(file, (char *)buf + done, len - done, &pos);
-		if (n <= 0)
-			return n < 0 ? (int)n : -EIO;
+		if (n < 0)
+			return (int)n;
+		if (n == 0) {
+			memset((char *)buf + done, 0, len - done);
+			return 0;
+		}
 		done += (size_t)n;
 	}
 	return 0;
