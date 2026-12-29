@@ -173,7 +173,6 @@ static int vdi_read(struct vdloop_device *lo, void *buf, size_t len, loff_t pos)
 	u32 blk_off = (u32)(pos % st->block_size);
 	u32 phys_blk;
 	loff_t phys_pos;
-	ssize_t ret;
 
 	if (blk_idx >= st->blocks_in_image)
 		return -EIO;
@@ -185,8 +184,7 @@ static int vdi_read(struct vdloop_device *lo, void *buf, size_t len, loff_t pos)
 	}
 
 	phys_pos = st->offset_data + ((loff_t)phys_blk * st->block_size) + blk_off;
-	ret = kernel_read(lo->backing_file, buf, len, &phys_pos);
-	return (ret < 0) ? (int)ret : 0;
+	return vdloop_kread_full(lo->backing_file, buf, len, phys_pos);
 }
 
 static int vdi_write(struct vdloop_device *lo, const void *buf, size_t len, loff_t pos)
@@ -196,7 +194,6 @@ static int vdi_write(struct vdloop_device *lo, const void *buf, size_t len, loff
 	u32 blk_off = (u32)(pos % st->block_size);
 	u32 phys_blk;
 	loff_t phys_pos, bmap_pos;
-	ssize_t ret;
 
 	if (blk_idx >= st->blocks_in_image)
 		return -EIO;
@@ -212,18 +209,17 @@ static int vdi_write(struct vdloop_device *lo, const void *buf, size_t len, loff
 		st->hdr.blocks_allocated = cpu_to_le32(new_blk + 1);
 
 		bmap_pos = le32_to_cpu(st->hdr.offset_bmap) + ((loff_t)blk_idx * sizeof(u32));
-		ret = kernel_write(lo->backing_file, &le_blk, sizeof(le_blk), &bmap_pos);
-		if (ret < 0)
-			return (int)ret;
+		if (vdloop_kwrite_full(lo->backing_file, &le_blk, sizeof(le_blk), bmap_pos))
+			return -EIO;
 		{
 			loff_t hdr_pos = offsetof(struct vdi_header, blocks_allocated);
-			kernel_write(lo->backing_file, &st->hdr.blocks_allocated, sizeof(u32), &hdr_pos);
+			if (vdloop_kwrite_full(lo->backing_file, &st->hdr.blocks_allocated, sizeof(u32), hdr_pos))
+				return -EIO;
 		}
 	}
 
 	phys_pos = st->offset_data + ((loff_t)phys_blk * st->block_size) + blk_off;
-	ret = kernel_write(lo->backing_file, buf, len, &phys_pos);
-	return (ret < 0) ? (int)ret : 0;
+	return vdloop_kwrite_full(lo->backing_file, buf, len, phys_pos);
 }
 
 static int vdi_discard(struct vdloop_device *lo, size_t len, loff_t pos)
