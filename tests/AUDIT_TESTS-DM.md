@@ -24,3 +24,18 @@ Runs [`vdsk-dm/test_qemu_vdsk.sh`](../vdsk-dm/test_qemu_vdsk.sh) (skips cleanly 
 ```bash
 sudo make -C vdsk-dm test-qemu
 ```
+
+---
+
+## 3. E2E Guest-Booted Alpine QEMU Proof (`task-1205`)
+
+Separate from the host-side `test-qemu` contract check above, `task-1205` exercises a full guest-booted Alpine Linux UEFI VM backed by `vdsk-dm` (`losetup` + `dmsetup` linear mapping at `payload_offset`).
+
+- **Setup**: `vdsk-dm create /tmp/alpine_dm.vdsk 1073741824`, `losetup`, `vdsk-dm dm-create vdsk_alpine_e2e`, `sgdisk` + `kpartx -av -p p`, `mkfs.vfat` + `mkfs.ext4`, Alpine `linux-virt` + `BOOTX64.EFI`.
+- **Guest Boot & Integrity**: QEMU booted OVMF UEFI -> GRUB -> `linux-virt`, printed `ALPINE_BOOT_TEST_OK`, and executed `poweroff -f` (24s).
+- **Host Remount Verification**:
+  - `Host SHA256: OK`, `Host MD5: OK`
+  - `e2fsck -fn /dev/mapper/vdsk_alpine_e2ep2`: `2681/59136 files (0.1% non-contiguous), 33638/236283 blocks`, 0 errors.
+  - `vdsk-dm info`: `version=1 header_size=4096 payload_offset=4194304 virtual_size=1073741824 sector_size=512 flags=0x11 gen=1 crc32c=0xdd09803f`.
+- **Dirty / Generation Semantics**: `gen=1` with `flags=0x11` (no `VDSK_FLAG_DIRTY` bit) is expected after a clean `poweroff -f` on a `BASE` image. A `DELTA` image or crash-poweroff (`kill -9` QEMU) variant would require explicit dirty tracking.
+- **Teardown**: `umount`, `e2fsck -fn`, `kpartx -dv -p p`, `vdsk-dm dm-remove vdsk_alpine_e2e`, and `losetup -d` all ran on teardown, leaving zero stale loop or mapper nodes.
