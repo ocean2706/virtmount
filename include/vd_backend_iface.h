@@ -24,6 +24,8 @@ struct vdloop_fmt_ops {
 
 void *vdloop_get_priv(struct vdloop_device *lo);
 void vdloop_set_priv(struct vdloop_device *lo, void *priv);
+int vdloop_kread_full(struct file *file, void *buf, size_t len, loff_t pos);
+int vdloop_kwrite_full(struct file *file, const void *buf, size_t len, loff_t pos);
 #endif
 
 #endif /* _VDLOOP_BACKEND_IFACE_H */

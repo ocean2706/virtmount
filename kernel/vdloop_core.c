@@ -41,7 +41,34 @@ struct vdloop_device {
 	void *fmt_priv;
 	struct mutex lock;
 	struct workqueue_struct *wq;
+	bool compacting;
 };
+
+int vdloop_kread_full(struct file *file, void *buf, size_t len, loff_t pos)
+{
+	size_t done = 0;
+
+	while (done < len) {
+		ssize_t n = kernel_read(file, (char *)buf + done, len - done, &pos);
+		if (n <= 0)
+			return n < 0 ? (int)n : -EIO;
+		done += (size_t)n;
+	}
+	return 0;
+}
+
+int vdloop_kwrite_full(struct file *file, const void *buf, size_t len, loff_t pos)
+{
+	size_t done = 0;
+
+	while (done < len) {
+		ssize_t n = kernel_write(file, (const char *)buf + done, len - done, &pos);
+		if (n <= 0)
+			return n < 0 ? (int)n : -EIO;
+		done += (size_t)n;
+	}
+	return 0;
+}
 
 void *vdloop_get_priv(struct vdloop_device *lo)
 {
@@ -450,14 +477,20 @@ static int vdloop_ioctl(struct block_device *bdev, blk_mode_t mode,
 		int ret = -EOPNOTSUPP;
 		unsigned int memflags;
 
-		if (disk_openers(lo->disk) > 1)
+		mutex_lock(&lo->lock);
+		if (disk_openers(lo->disk) > 1) {
+			mutex_unlock(&lo->lock);
 			return -EBUSY;
+		}
+		lo->compacting = true;
+		mutex_unlock(&lo->lock);
 
 		memflags = blk_mq_freeze_queue(lo->disk->queue);
 		flush_workqueue(lo->wq);
 		mutex_lock(&lo->lock);
 		if (lo->backing_file && lo->fmt_ops && lo->fmt_ops->compact)
 			ret = lo->fmt_ops->compact(lo);
+		lo->compacting = false;
 		mutex_unlock(&lo->lock);
 		blk_mq_unfreeze_queue(lo->disk->queue, memflags);
 		return ret;
@@ -467,8 +500,21 @@ static int vdloop_ioctl(struct block_device *bdev, blk_mode_t mode,
 	}
 }
 
+static int vdloop_bdev_open(struct gendisk *disk, blk_mode_t mode)
+{
+	struct vdloop_device *lo = disk->private_data;
+	int ret = 0;
+
+	mutex_lock(&lo->lock);
+	if (lo->compacting)
+		ret = -EBUSY;
+	mutex_unlock(&lo->lock);
+	return ret;
+}
+
 static const struct block_device_operations vdloop_fops = {
 	.owner = THIS_MODULE,
+	.open  = vdloop_bdev_open,
 	.ioctl = vdloop_ioctl,
 };
 
