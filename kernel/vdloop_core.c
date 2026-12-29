@@ -262,34 +262,48 @@ static int vdi_compact(struct vdloop_device *lo)
 	if (!buf)
 		return -ENOMEM;
 
-	for (i = 0; i < st->blocks_in_image && alloc > 0; i++) {
-		u32 phys = le32_to_cpu(st->bmap[i]);
+	for (i = 0; i < alloc; i++) {
 		u32 last_phys = alloc - 1;
-		u32 j;
+		u32 j, k;
+		bool p_used = false;
 		loff_t src_pos, dst_pos, bmap_pos;
 
-		if (VDI_IS_ALLOCATED(phys))
+		for (k = 0; k < st->blocks_in_image; k++) {
+			if (le32_to_cpu(st->bmap[k]) == i) {
+				p_used = true;
+				break;
+			}
+		}
+		if (p_used)
 			continue;
 
-		/* Find logical block pointing to last_phys */
-		for (j = 0; j < st->blocks_in_image; j++) {
-			if (le32_to_cpu(st->bmap[j]) == last_phys)
+		while (alloc > i) {
+			last_phys = alloc - 1;
+			for (j = 0; j < st->blocks_in_image; j++) {
+				if (le32_to_cpu(st->bmap[j]) == last_phys)
+					break;
+			}
+			if (j < st->blocks_in_image)
 				break;
+			alloc--;
 		}
-		if (j == st->blocks_in_image || last_phys <= i)
+		if (alloc <= i)
 			break;
 
 		src_pos = st->offset_data + ((loff_t)last_phys * st->block_size);
 		dst_pos = st->offset_data + ((loff_t)i * st->block_size);
-		if (kernel_read(lo->backing_file, buf, st->block_size, &src_pos) != st->block_size ||
-		    kernel_write(lo->backing_file, buf, st->block_size, &dst_pos) != st->block_size) {
+		if (vdloop_kread_full(lo->backing_file, buf, st->block_size, src_pos) ||
+		    vdloop_kwrite_full(lo->backing_file, buf, st->block_size, dst_pos)) {
 			ret = -EIO;
 			break;
 		}
 
 		st->bmap[j] = cpu_to_le32(i);
 		bmap_pos = le32_to_cpu(st->hdr.offset_bmap) + ((loff_t)j * sizeof(u32));
-		kernel_write(lo->backing_file, &st->bmap[j], sizeof(u32), &bmap_pos);
+		if (vdloop_kwrite_full(lo->backing_file, &st->bmap[j], sizeof(u32), bmap_pos)) {
+			ret = -EIO;
+			break;
+		}
 		alloc--;
 	}
 
