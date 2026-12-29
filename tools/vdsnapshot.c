@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
  * vdsnapshot.c - Snapshot management tool for vdloop images
- * Supports VDI (.vdi), VMDK (.vmdk), and VHD/VHDX/VPC (.vhd, .vhdx, .vpc).
+ * Supports VMDK backing chains (qemu-img -b) and host CoW (--reflink=auto)
+ * snapshots for VDI, VHDX, and VHD/VPC.
  */
 
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,10 +25,10 @@ static const char *detect_fmt(const char *path)
 		return "vdi";
 	if (strcasecmp(ext, ".vmdk") == 0)
 		return "vmdk";
-	if (strcasecmp(ext, ".vhdx") == 0 ||
-	    strcasecmp(ext, ".vhd") == 0 ||
-	    strcasecmp(ext, ".vpc") == 0)
+	if (strcasecmp(ext, ".vhdx") == 0)
 		return "vhdx";
+	if (strcasecmp(ext, ".vhd") == 0 || strcasecmp(ext, ".vpc") == 0)
+		return "vpc";
 	return NULL;
 }
 
@@ -48,7 +50,11 @@ static int run_cmd(char *const argv[])
 		perror("waitpid");
 		return 1;
 	}
-	return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+	if (WIFEXITED(status))
+		return WEXITSTATUS(status);
+	if (WIFSIGNALED(status))
+		return 128 + WTERMSIG(status);
+	return 1;
 }
 
 static void usage(const char *prog)
@@ -57,7 +63,7 @@ static void usage(const char *prog)
 		"Usage:\n"
 		"  %s create <base_image> <snapshot_image>\n"
 		"  %s info   <image>\n"
-		"  %s commit <snapshot_image>\n"
+		"  %s commit <snapshot_image>   (vmdk only)\n"
 		"  %s check  <image>\n"
 		"  %s -V | --version\n",
 		prog, prog, prog, prog, prog);
@@ -80,23 +86,37 @@ int main(int argc, char **argv)
 	}
 
 	if (strcmp(argv[1], "create") == 0) {
-		const char *fmt;
+		const char *base_fmt, *snap_fmt;
+		char base_abs[PATH_MAX];
+
 		if (argc != 4) {
 			usage(argv[0]);
 			return 1;
 		}
-		fmt = detect_fmt(argv[2]);
-		if (!fmt)
-			fmt = detect_fmt(argv[3]);
-		if (!fmt) {
-			fprintf(stderr, "vdsnapshot: unsupported extension (use .vdi, .vmdk, .vhd, .vhdx, .vpc)\n");
+		if (access(argv[2], R_OK) != 0) {
+			perror(argv[2]);
 			return 1;
 		}
-		char *cmd[] = {
-			"qemu-img", "create", "-f", (char *)fmt,
-			"-b", argv[2], "-F", (char *)fmt, argv[3], NULL
-		};
-		return run_cmd(cmd);
+		if (!realpath(argv[2], base_abs)) {
+			perror("realpath");
+			return 1;
+		}
+		base_fmt = detect_fmt(base_abs);
+		snap_fmt = detect_fmt(argv[3]);
+		if (!base_fmt || !snap_fmt || strcmp(base_fmt, snap_fmt) != 0) {
+			fprintf(stderr, "vdsnapshot: base and snapshot must have matching supported extensions (.vdi, .vmdk, .vhdx, .vhd, .vpc)\n");
+			return 1;
+		}
+		if (strcmp(base_fmt, "vmdk") == 0) {
+			char *cmd[] = {
+				"qemu-img", "create", "-f", "vmdk",
+				"-b", base_abs, "-F", "vmdk", argv[3], NULL
+			};
+			return run_cmd(cmd);
+		} else {
+			char *cmd[] = { "cp", "--reflink=auto", base_abs, argv[3], NULL };
+			return run_cmd(cmd);
+		}
 	}
 
 	if (strcmp(argv[1], "info") == 0 && argc == 3) {
@@ -105,7 +125,12 @@ int main(int argc, char **argv)
 	}
 
 	if (strcmp(argv[1], "commit") == 0 && argc == 3) {
-		char *cmd[] = { "qemu-img", "commit", argv[2], NULL };
+		const char *fmt = detect_fmt(argv[2]);
+		if (!fmt || strcmp(fmt, "vmdk") != 0) {
+			fprintf(stderr, "vdsnapshot: commit is only supported for .vmdk backing-chain snapshots\n");
+			return 1;
+		}
+		char *cmd[] = { "qemu-img", "commit", "-f", "vmdk", argv[2], NULL };
 		return run_cmd(cmd);
 	}
 
