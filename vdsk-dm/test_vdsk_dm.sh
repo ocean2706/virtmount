@@ -68,5 +68,8 @@ DELTA="$TMP/delta.vdsk"
 "$BIN" add-extent "$DELTA" 0 4194304 1048576 1
 "$BIN" info "$DELTA" | grep -q 'flags=0x19'
 "$BIN" list-extents "$DELTA" | grep -q '^\[0\] virt=0 phys=4194304 len=1048576 state=1$'
+! "$BIN" add-extent "$DELTA" 524288 5242880 1048576 1 2>/dev/null
+! "$BIN" add-extent "$DELTA" 1048576 0 1048576 1 2>/dev/null
+! "$BIN" add-extent "$DELTA" 1048576 5242880 1048576 9 2>/dev/null
 
 echo "ALL_VDSK_DM_TESTS_PASSED"

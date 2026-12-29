@@ -255,12 +255,37 @@ int main(int argc, char **argv)
 		uint64_t poff = parse_u64(argv[4], "phys_off");
 		uint64_t elen = parse_u64(argv[5], "len");
 		uint32_t estate = (uint32_t)parse_u64(argv[6], "state");
+		uint32_t aunit = le32toh(hdr.alloc_unit);
+		uint64_t i;
 
-		if (elen == 0 || (estate == 1 && poff == 0)) {
-			fprintf(stderr, "Invalid extent parameters (len=%llu phys=%llu state=%u)\n",
-				(unsigned long long)elen, (unsigned long long)poff, estate);
+		if (elen == 0 || estate > 2 || (estate == 1 && poff == 0) ||
+		    (aunit && ((voff % aunit) || (elen % aunit)))) {
+			fprintf(stderr, "Invalid extent parameters (virt=%llu len=%llu phys=%llu state=%u)\n",
+				(unsigned long long)voff, (unsigned long long)elen,
+				(unsigned long long)poff, estate);
 			close(fd);
 			return 1;
+		}
+		if (lseek(fd, (off_t)idx_off, SEEK_SET) < 0) {
+			perror("lseek");
+			close(fd);
+			return 1;
+		}
+		for (i = 0; i < cnt; i++) {
+			struct vdsk_extent_entry_v1 prev;
+			uint64_t pv, pl;
+			if (read_full(fd, &prev, sizeof(prev)) < 0) {
+				perror("read extent");
+				close(fd);
+				return 1;
+			}
+			pv = le64toh(prev.virt_offset);
+			pl = le64toh(prev.length);
+			if (voff < pv + pl && pv < voff + elen) {
+				fprintf(stderr, "Overlapping extent at virt=%llu\n", (unsigned long long)voff);
+				close(fd);
+				return 1;
+			}
 		}
 		memset(&ext, 0, sizeof(ext));
 		ext.virt_offset = htole64(voff);
