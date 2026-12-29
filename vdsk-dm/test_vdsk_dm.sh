@@ -80,4 +80,12 @@ COMPACT="$TMP/compact.vdsk"
 "$BIN" compact "$IMG" "$COMPACT"
 "$BIN" info "$COMPACT" | grep -q 'flags=0x31'
 
+# 8. flatten & export
+FLAT="$TMP/flat.vdsk"
+"$BIN" flatten "$DELTA" "$IMG" "$FLAT"
+"$BIN" info "$FLAT" | grep -q 'flags=0x11'
+RAW="$TMP/out.raw"
+"$BIN" export "$FLAT" "$RAW"
+[ "$(stat -c %s "$RAW")" -eq 67108864 ]
+
 echo "ALL_VDSK_DM_TESTS_PASSED"

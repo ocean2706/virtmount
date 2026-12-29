@@ -515,6 +515,127 @@ int main(int argc, char **argv)
 		return 0;
 	}
 
+	if (strcmp(argv[1], "flatten") == 0 && (argc == 5 || argc == 6)) {
+		int force = (argc == 6 && strcmp(argv[5], "--force") == 0);
+		struct vdsk_header_v1 lhdr, phdr, ohdr;
+		int lfd, pfd, ofd;
+		uint64_t vsize, poff, done = 0;
+		uint64_t l_idx_off, l_cnt;
+		uint8_t buf[65536];
+
+		if (load_hdr(argv[2], &lhdr) < 0 || load_hdr(argv[3], &phdr) < 0) {
+			fprintf(stderr, "Invalid leaf or parent header\n");
+			return 1;
+		}
+		if (((le64toh(lhdr.flags) | le64toh(phdr.flags)) & VDSK_FLAG_DIRTY) && !force) {
+			fprintf(stderr, "Dirty flag set on leaf/parent (use --force)\n");
+			return 5;
+		}
+		lfd = open(argv[2], O_RDONLY);
+		pfd = open(argv[3], O_RDONLY);
+		ofd = open(argv[4], O_WRONLY | O_CREAT | O_EXCL, 0644);
+		if (lfd < 0 || pfd < 0 || ofd < 0) {
+			perror("open");
+			if (lfd >= 0) close(lfd);
+			if (pfd >= 0) close(pfd);
+			if (ofd >= 0) close(ofd);
+			return 1;
+		}
+		vsize = le64toh(lhdr.virtual_size);
+		poff = VDSK_DEFAULT_ALIGN;
+		memset(&ohdr, 0, sizeof(ohdr));
+		memcpy(ohdr.magic, VDSK_MAGIC_STR, VDSK_MAGIC_LEN);
+		ohdr.version = htole32(VDSK_VERSION_1);
+		ohdr.header_size = htole32(VDSK_HEADER_SIZE);
+		ohdr.image_type = htole32(VDSK_TYPE_BASE);
+		ohdr.payload_offset = htole64(poff);
+		ohdr.virtual_size = lhdr.virtual_size;
+		ohdr.sector_size = lhdr.sector_size;
+		ohdr.flags = htole64(VDSK_FLAG_THIN | VDSK_FLAG_ALIGNED_PAYLOAD);
+		if (hdr_flush(ofd, &ohdr, 1) < 0 || ftruncate(ofd, (off_t)(poff + vsize)) < 0) {
+			close(lfd); close(pfd); close(ofd);
+			return 1;
+		}
+		l_idx_off = le64toh(lhdr.index_offset);
+		l_cnt = le64toh(lhdr.index_entries);
+		lseek(ofd, (off_t)poff, SEEK_SET);
+		while (done < vsize) {
+			size_t chunk = (vsize - done) > sizeof(buf) ? sizeof(buf) : (size_t)(vsize - done);
+			uint32_t state = VDSK_EXT_PARENT;
+			uint64_t phys = 0, i;
+
+			lseek(lfd, (off_t)l_idx_off, SEEK_SET);
+			for (i = 0; i < l_cnt; i++) {
+				struct vdsk_extent_entry_v1 ext;
+				uint64_t ev, el;
+				if (read_full(lfd, &ext, sizeof(ext)) < 0) break;
+				ev = le64toh(ext.virt_offset);
+				el = le64toh(ext.length);
+				if (done >= ev && done < ev + el) {
+					state = le32toh(ext.state);
+					phys = le64toh(ext.phys_offset) + (done - ev);
+					break;
+				}
+			}
+			memset(buf, 0, chunk);
+			if (state == VDSK_EXT_DATA) {
+				lseek(lfd, (off_t)phys, SEEK_SET);
+				(void)read(lfd, buf, chunk);
+			} else if (state == VDSK_EXT_PARENT) {
+				lseek(pfd, (off_t)(le64toh(phdr.payload_offset) + done), SEEK_SET);
+				(void)read(pfd, buf, chunk);
+			}
+			if (write_full(ofd, buf, chunk) < 0) {
+				close(lfd); close(pfd); close(ofd);
+				return 1;
+			}
+			done += chunk;
+		}
+		hdr_flush(ofd, &ohdr, 0);
+		close(lfd); close(pfd); close(ofd);
+		printf("Flattened %s + %s -> %s\n", argv[2], argv[3], argv[4]);
+		return 0;
+	}
+
+	if (strcmp(argv[1], "export") == 0 && argc == 4) {
+		struct vdsk_header_v1 hdr;
+		int in_fd, out_fd;
+		uint64_t vsize, poff, done = 0;
+		uint8_t buf[65536];
+
+		if (load_hdr(argv[2], &hdr) < 0) {
+			perror(argv[2]);
+			return 1;
+		}
+		in_fd = open(argv[2], O_RDONLY);
+		out_fd = open(argv[3], O_WRONLY | O_CREAT | O_EXCL, 0644);
+		if (in_fd < 0 || out_fd < 0) {
+			if (in_fd >= 0) close(in_fd);
+			if (out_fd >= 0) close(out_fd);
+			return 1;
+		}
+		vsize = le64toh(hdr.virtual_size);
+		poff = le64toh(hdr.payload_offset);
+		lseek(in_fd, (off_t)poff, SEEK_SET);
+		while (done < vsize) {
+			size_t chunk = (vsize - done) > sizeof(buf) ? sizeof(buf) : (size_t)(vsize - done);
+			ssize_t n = read(in_fd, buf, chunk);
+			if (n < 0 && errno == EINTR) continue;
+			if (n <= 0) memset(buf, 0, chunk);
+			else if ((size_t)n < chunk) memset(buf + n, 0, chunk - (size_t)n);
+			if (write_full(out_fd, buf, chunk) < 0) {
+				close(in_fd); close(out_fd);
+				return 1;
+			}
+			done += chunk;
+		}
+		fdatasync(out_fd);
+		close(in_fd);
+		close(out_fd);
+		printf("Exported %s -> %s (%llu bytes)\n", argv[2], argv[3], (unsigned long long)vsize);
+		return 0;
+	}
+
 	if (strcmp(argv[1], "compact") == 0 && argc == 4) {
 		struct vdsk_header_v1 hdr;
 		struct stat st;
