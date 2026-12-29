@@ -44,6 +44,7 @@ struct vdsk_chain_layer {
 };
 
 static volatile sig_atomic_t g_stop = 0;
+static volatile sig_atomic_t g_abort = 0;
 
 static void on_sig(int sig)
 {
@@ -324,7 +325,11 @@ static int ublk_ctrl_cmd(int ctrl_fd, uint32_t cmd_op, struct ublksrv_ctrl_cmd *
 	__sync_synchronize();
 	*r.sq_tail = tail + 1;
 
-	if (sys_io_uring_enter(r.ring_fd, 1, 1, IORING_ENTER_GETEVENTS, NULL) < 0) {
+	int er;
+	do {
+		er = sys_io_uring_enter(r.ring_fd, 1, 1, IORING_ENTER_GETEVENTS, NULL);
+	} while (er < 0 && errno == EINTR);
+	if (er < 0) {
 		ublk_ring_destroy(&r);
 		return -1;
 	}
@@ -418,7 +423,7 @@ static void submit_io_cmd(struct ublk_ring *r, int char_fd, uint32_t cmd_op,
 {
 	uint32_t tail = *r->sq_tail;
 	uint32_t idx = tail & *r->sq_mask;
-	struct io_uring_sqe *sqe = &r->sqes[idx];
+	struct io_uring_sqe *sqe = (struct io_uring_sqe *)((uint8_t *)r->sqes + (size_t)idx * 128U);
 	memset(sqe, 0, sizeof(*sqe));
 	sqe->opcode = IORING_OP_URING_CMD;
 	sqe->fd = char_fd;
@@ -434,54 +439,34 @@ static void submit_io_cmd(struct ublk_ring *r, int char_fd, uint32_t cmd_op,
 	*r->sq_tail = tail + 1;
 }
 
-struct data_thread_arg {
-	struct ublk_srv_state *s;
-	struct ublk_ring *ring;
-	struct ublksrv_io_desc *iods;
-	uint8_t *io_bufs;
-	pid_t tid;
+struct start_thread_arg {
+	int ctrl_fd;
+	int dev_id;
+	pid_t pid;
+	int rc;
+	int err;
 };
 
-static void *data_plane_thread(void *arg)
+static void *start_dev_thread(void *arg)
 {
-	struct data_thread_arg *a = (struct data_thread_arg *)arg;
-	for (uint16_t t = 0; t < QUEUE_DEPTH; t++)
-		submit_io_cmd(a->ring, a->s->char_fd, UBLK_IO_FETCH_REQ, t, 0,
-			      (uint64_t)(uintptr_t)(a->io_bufs + (size_t)t * MAX_IO_SIZE));
-	sys_io_uring_enter(a->ring->ring_fd, QUEUE_DEPTH, 0, 0, NULL);
-	__atomic_store_n(&a->tid, (pid_t)syscall(SYS_gettid), __ATOMIC_RELEASE);
-	struct pollfd pfd = { .fd = a->ring->ring_fd, .events = POLLIN };
-	while (!g_stop) {
-		if (poll(&pfd, 1, 200) <= 0)
-			continue;
-		if (sys_io_uring_enter(a->ring->ring_fd, 0, 1, IORING_ENTER_GETEVENTS, NULL) < 0) {
-			if (errno == EINTR) continue;
-			break;
-		}
-		uint32_t chead = *a->ring->cq_head;
-		uint32_t ctail = *a->ring->cq_tail;
-		uint32_t sub = 0;
-		while (chead != ctail) {
-			struct io_uring_cqe *cqe = &a->ring->cqes[chead & *a->ring->cq_mask];
-			uint16_t tag = (uint16_t)cqe->user_data;
-			uint8_t *buf = a->io_bufs + (size_t)tag * MAX_IO_SIZE;
-			if (cqe->res == UBLK_IO_RES_ABORT) {
-				g_stop = 1;
-				submit_io_cmd(a->ring, a->s->char_fd, UBLK_IO_COMMIT_AND_FETCH_REQ,
-					      tag, -EIO, (uint64_t)(uintptr_t)buf);
-				sub++;
-				chead++;
-				continue;
-			}
-			int res = handle_ublk_io(a->s, &a->iods[tag], buf);
-			submit_io_cmd(a->ring, a->s->char_fd, UBLK_IO_COMMIT_AND_FETCH_REQ,
-				      tag, res, (uint64_t)(uintptr_t)buf);
-			sub++;
-			chead++;
-		}
-		*a->ring->cq_head = chead;
-		if (sub > 0)
-			sys_io_uring_enter(a->ring->ring_fd, sub, 0, 0, NULL);
+	sigset_t set;
+	sigemptyset(&set);
+	sigaddset(&set, SIGINT);
+	sigaddset(&set, SIGTERM);
+	pthread_sigmask(SIG_BLOCK, &set, NULL);
+
+	struct start_thread_arg *a = (struct start_thread_arg *)arg;
+	struct ublksrv_ctrl_cmd start_cmd = {
+		.dev_id = (uint32_t)a->dev_id,
+		.queue_id = 0xffff,
+		.data[0] = (uint64_t)a->pid,
+	};
+	a->rc = ublk_ctrl_cmd(a->ctrl_fd, UBLK_U_CMD_START_DEV, &start_cmd);
+	a->err = (a->rc < 0) ? errno : 0;
+	if (a->rc < 0) {
+		errno = a->err;
+		perror("UBLK_CMD_START_DEV");
+		g_abort = 1;
 	}
 	return NULL;
 }
@@ -497,8 +482,8 @@ int main(int argc, char **argv)
 		int cfd = open(UBLK_CTRL_DEV, O_RDWR);
 		if (cfd < 0) { perror(UBLK_CTRL_DEV); return 1; }
 		struct ublksrv_ctrl_cmd cmd = { .dev_id = (uint32_t)dev_id, .queue_id = 0xffff };
-		(void)ublk_ctrl_cmd(cfd, UBLK_CMD_STOP_DEV, &cmd);
-		int rc = ublk_ctrl_cmd(cfd, UBLK_CMD_DEL_DEV, &cmd);
+		(void)ublk_ctrl_cmd(cfd, UBLK_U_CMD_STOP_DEV, &cmd);
+		int rc = ublk_ctrl_cmd(cfd, UBLK_U_CMD_DEL_DEV, &cmd);
 		close(cfd);
 		return rc < 0 ? 1 : 0;
 	}
@@ -543,6 +528,7 @@ int main(int argc, char **argv)
 		.queue_depth = QUEUE_DEPTH,
 		.max_io_buf_bytes = MAX_IO_SIZE,
 		.dev_id = (uint32_t)s.dev_id,
+		.flags = UBLK_F_URING_CMD_COMP_IN_TASK | UBLK_F_CMD_IOCTL_ENCODE,
 		.ublksrv_pid = getpid(),
 	};
 	struct ublksrv_ctrl_cmd add_cmd = {
@@ -551,13 +537,15 @@ int main(int argc, char **argv)
 		.addr = (uint64_t)(uintptr_t)&info,
 		.len = sizeof(info),
 	};
-	if (ublk_ctrl_cmd(s.ctrl_fd, UBLK_CMD_ADD_DEV, &add_cmd) < 0) {
+	if (ublk_ctrl_cmd(s.ctrl_fd, UBLK_U_CMD_ADD_DEV, &add_cmd) < 0) {
 		perror("UBLK_CMD_ADD_DEV");
 		close(s.ctrl_fd);
 		chain_free(s.layers, s.n_layers);
 		return 1;
 	}
 	s.dev_id = (int)info.dev_id;
+	fprintf(stderr, "[vdsk-ublkd] ADD_DEV ok (dev_id=%d)\n", s.dev_id);
+	fflush(stderr);
 
 	struct ublk_params params = {
 		.len = sizeof(params),
@@ -589,7 +577,7 @@ int main(int argc, char **argv)
 	struct ublksrv_io_desc *iods = MAP_FAILED;
 	uint8_t *io_bufs = NULL;
 	struct ublk_ring ring = { .ring_fd = -1 };
-	if (ublk_ctrl_cmd(s.ctrl_fd, UBLK_CMD_SET_PARAMS, &p_cmd) < 0) {
+	if (ublk_ctrl_cmd(s.ctrl_fd, UBLK_U_CMD_SET_PARAMS, &p_cmd) < 0) {
 		perror("UBLK_CMD_SET_PARAMS");
 		goto out_del;
 	}
@@ -615,32 +603,73 @@ int main(int argc, char **argv)
 		goto out_del;
 	}
 
-	struct data_thread_arg darg = { .s = &s, .ring = &ring, .iods = iods, .io_bufs = io_bufs, .tid = 0 };
-	pthread_t dthread;
-	pthread_create(&dthread, NULL, data_plane_thread, &darg);
-
-	pid_t d_tid = 0;
-	while ((d_tid = __atomic_load_n(&darg.tid, __ATOMIC_ACQUIRE)) == 0) {
-		struct timespec ts = { .tv_sec = 0, .tv_nsec = 1000000L };
-		nanosleep(&ts, NULL);
-	}
-
-	struct ublksrv_ctrl_cmd start_cmd = {
-		.dev_id = (uint32_t)s.dev_id,
-		.queue_id = 0xffff,
-		.data[0] = (uint64_t)d_tid,
-	};
-	if (ublk_ctrl_cmd(s.ctrl_fd, UBLK_CMD_START_DEV, &start_cmd) < 0) {
-		perror("UBLK_CMD_START_DEV");
-		g_stop = 1;
-		pthread_join(dthread, NULL);
+	for (uint16_t t = 0; t < QUEUE_DEPTH; t++)
+		submit_io_cmd(&ring, s.char_fd, UBLK_U_IO_FETCH_REQ, t, 0,
+			      (uint64_t)(uintptr_t)(io_bufs + (size_t)t * MAX_IO_SIZE));
+	int er = sys_io_uring_enter(ring.ring_fd, QUEUE_DEPTH, 0, 0, NULL);
+	if (er != QUEUE_DEPTH) {
+		perror("initial FETCH_REQ");
 		goto out_del;
 	}
+
+	struct start_thread_arg sarg = {
+		.ctrl_fd = s.ctrl_fd,
+		.dev_id = s.dev_id,
+		.pid = getpid(),
+		.rc = 0,
+		.err = 0,
+	};
+	pthread_t sthread;
+	pthread_create(&sthread, NULL, start_dev_thread, &sarg);
+
 	printf("vdsk-ublkd serving /dev/ublkb%d (%s, %llu bytes)\n",
 	       s.dev_id, s.readonly ? "RO" : "RW", (unsigned long long)s.virtual_size);
 	fflush(stdout);
 
-	pthread_join(dthread, NULL);
+	struct pollfd pfd = { .fd = ring.ring_fd, .events = POLLIN };
+	while (!g_stop && !g_abort) {
+		int pr = poll(&pfd, 1, 200);
+		if (pr < 0) {
+			if (errno == EINTR) continue;
+			break;
+		}
+		if (pr == 0) continue;
+		if (pfd.revents & (POLLERR | POLLNVAL)) break;
+		if (sys_io_uring_enter(ring.ring_fd, 0, 1, IORING_ENTER_GETEVENTS, NULL) < 0) {
+			if (errno == EINTR) continue;
+			break;
+		}
+		uint32_t chead = *ring.cq_head;
+		uint32_t ctail = *ring.cq_tail;
+		uint32_t sub = 0;
+		while (chead != ctail) {
+			struct io_uring_cqe *cqe = &ring.cqes[chead & *ring.cq_mask];
+			uint16_t tag = (uint16_t)cqe->user_data;
+			uint8_t *buf = io_bufs + (size_t)tag * MAX_IO_SIZE;
+			if (cqe->res == UBLK_IO_RES_ABORT) {
+				g_abort = 1;
+				submit_io_cmd(&ring, s.char_fd, UBLK_U_IO_COMMIT_AND_FETCH_REQ,
+					      tag, -EIO, (uint64_t)(uintptr_t)buf);
+				sub++;
+				chead++;
+				continue;
+			}
+			int res = handle_ublk_io(&s, &iods[tag], buf);
+			submit_io_cmd(&ring, s.char_fd, UBLK_U_IO_COMMIT_AND_FETCH_REQ,
+				      tag, res, (uint64_t)(uintptr_t)buf);
+			sub++;
+			chead++;
+		}
+		*ring.cq_head = chead;
+		if (sub > 0)
+			sys_io_uring_enter(ring.ring_fd, sub, 0, 0, NULL);
+	}
+
+	pthread_join(sthread, NULL);
+	if (sarg.rc == 0 && s.dev_id >= 0 && s.ctrl_fd >= 0) {
+		struct ublksrv_ctrl_cmd scmd = { .dev_id = (uint32_t)s.dev_id, .queue_id = 0xffff };
+		(void)ublk_ctrl_cmd(s.ctrl_fd, UBLK_U_CMD_STOP_DEV, &scmd);
+	}
 
 out_del:
 	pthread_mutex_lock(&s.hdr_lock);
@@ -649,14 +678,13 @@ out_del:
 		(void)flush_hdr_fd(s.layers[0].fd, &s.layers[0].hdr);
 	}
 	pthread_mutex_unlock(&s.hdr_lock);
-	if (s.dev_id >= 0 && s.ctrl_fd >= 0) {
-		struct ublksrv_ctrl_cmd dcmd = { .dev_id = (uint32_t)s.dev_id, .queue_id = 0xffff };
-		(void)ublk_ctrl_cmd(s.ctrl_fd, UBLK_CMD_STOP_DEV, &dcmd);
-		(void)ublk_ctrl_cmd(s.ctrl_fd, UBLK_CMD_DEL_DEV, &dcmd);
-	}
 	if (iods != MAP_FAILED) munmap(iods, iod_sz);
 	ublk_ring_destroy(&ring);
 	if (s.char_fd >= 0) close(s.char_fd);
+	if (s.dev_id >= 0 && s.ctrl_fd >= 0) {
+		struct ublksrv_ctrl_cmd dcmd = { .dev_id = (uint32_t)s.dev_id, .queue_id = 0xffff };
+		(void)ublk_ctrl_cmd(s.ctrl_fd, UBLK_U_CMD_DEL_DEV, &dcmd);
+	}
 	if (s.ctrl_fd >= 0) close(s.ctrl_fd);
 	free(io_bufs);
 	pthread_mutex_destroy(&s.hdr_lock);
