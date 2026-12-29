@@ -413,10 +413,17 @@ static int open_foreign_if_applicable(const char *path, struct ublk_srv_state *s
 		uint64_t blocks64 = s->virtual_size / s->f_block_size;
 		if (blocks64 > (UINT32_MAX / 4U)) { close(fd); return -1; }
 		s->f_vdi_blocks = (uint32_t)blocks64;
+		uint32_t off_b = le32toh(off_blocks);
+		struct stat vst;
+		if (fstat(fd, &vst) < 0 ||
+		    (uint64_t)off_b + (uint64_t)s->f_vdi_blocks * 4ULL > (uint64_t)vst.st_size) {
+			close(fd);
+			return -1;
+		}
 		s->f_vdi_bmap = calloc(s->f_vdi_blocks, sizeof(uint32_t));
 		if (!s->f_vdi_bmap ||
 		    pread_full(fd, s->f_vdi_bmap, s->f_vdi_blocks * 4U,
-			       (off_t)le32toh(off_blocks)) < 0) {
+			       (off_t)off_b) < 0) {
 			free(s->f_vdi_bmap);
 			close(fd);
 			return -1;
@@ -641,6 +648,17 @@ static void *start_dev_thread(void *arg)
 	return NULL;
 }
 
+static int parse_dev_id(const char *str, int *out)
+{
+	char *end = NULL;
+	errno = 0;
+	long v = strtol(str, &end, 10);
+	if (errno != 0 || !end || *end != '\0' || v < 0 || v > 0x7fffffffL)
+		return -1;
+	*out = (int)v;
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	if (argc >= 2 && (strcmp(argv[1], "-V") == 0 || strcmp(argv[1], "--version") == 0)) {
@@ -648,7 +666,11 @@ int main(int argc, char **argv)
 		return 0;
 	}
 	if (argc >= 3 && strcmp(argv[1], "del") == 0) {
-		int dev_id = atoi(argv[2]);
+		int dev_id = -1;
+		if (parse_dev_id(argv[2], &dev_id) < 0) {
+			fprintf(stderr, "vdsk-ublkd: invalid dev_id '%s'\n", argv[2]);
+			return 1;
+		}
 		int cfd = open(UBLK_CTRL_DEV, O_RDWR);
 		if (cfd < 0) { perror(UBLK_CTRL_DEV); return 1; }
 		struct ublksrv_ctrl_cmd cmd = { .dev_id = (uint32_t)dev_id, .queue_id = 0xffff };
@@ -675,17 +697,25 @@ int main(int argc, char **argv)
 	s.char_fd = -1;
 	int n_paths = argc - 1;
 	if (argc >= 4 && strcmp(argv[argc - 2], "--id") == 0) {
-		s.dev_id = atoi(argv[argc - 1]);
+		if (parse_dev_id(argv[argc - 1], &s.dev_id) < 0) {
+			fprintf(stderr, "vdsk-ublkd: invalid --id '%s'\n", argv[argc - 1]);
+			pthread_mutex_destroy(&s.hdr_lock);
+			return 1;
+		}
 		n_paths -= 2;
 	}
 	s.n_layers = n_paths;
 	s.f_fd = -1;
 	int f_rc = (n_paths == 1) ? open_foreign_if_applicable(argv[1], &s) : 0;
-	if (f_rc < 0)
+	if (f_rc < 0) {
+		pthread_mutex_destroy(&s.hdr_lock);
 		return 1;
+	}
 	if (f_rc == 0) {
-		if (chain_load((const char *const *)&argv[1], s.n_layers, 1, s.layers) < 0)
+		if (chain_load((const char *const *)&argv[1], s.n_layers, 1, s.layers) < 0) {
+			pthread_mutex_destroy(&s.hdr_lock);
 			return 1;
+		}
 		s.virtual_size = le64toh(s.layers[0].hdr.virtual_size);
 		s.readonly = (le64toh(s.layers[0].hdr.flags) & VDSK_FLAG_READONLY) ||
 			     (le32toh(s.layers[0].hdr.image_type) == VDSK_TYPE_DELTA);
