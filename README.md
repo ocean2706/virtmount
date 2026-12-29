@@ -6,9 +6,18 @@ User must be able to setup a virtual disk image as local device tree
 Also, the linux kernel must be able to rootmount a virtual disk partition
 Some existing userspace tools can be used but also more lowlevel kernel routines must be available.
 
+## What provides
+
+/dev/vdloop kernel device , supporting discard/trim for thin disk, allow linux to boot-from-vmdk
+vdlosetup  helper, allowing live compaction, allowing thin image to reflect real data size in order for tar/rsync/cp and other tools parse only real data compared to sparse images where all data have to be readed.
+
+lower memory footprint than libguestfs
 
 
-Old and somehow unclear goals, here
+
+
+
+## 8 years ago partial specs, here
 
 """ Assuming vdiskload is a tool that can be used to inform linux kernel about disk format and partitions, the following commands will be available:
 
