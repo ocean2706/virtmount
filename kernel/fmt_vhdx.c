@@ -46,6 +46,16 @@ static const u8 VHDX_VSIZE_GUID[16] = {
 	0xb2, 0x11, 0x5d, 0xbe, 0xd8, 0x3b, 0xf4, 0xb8
 };
 
+static const u8 VHDX_FILE_PARAM_GUID[16] = {
+	0x37, 0x67, 0xa1, 0xca, 0x36, 0xfa, 0x43, 0x4d,
+	0xb3, 0xb6, 0x33, 0xf0, 0xaa, 0x44, 0xe7, 0x6b
+};
+
+struct vhdx_file_params {
+	__le32 block_size;
+	__le32 flags;
+} __attribute__((packed));
+
 struct vhdx_meta_header {
 	__le64 signature;
 	__le16 reserved;
@@ -118,6 +128,7 @@ static int vhdx_open(struct vdloop_device *lo, struct file *file, u64 *virtual_s
 		}
 	}
 
+	st->block_size = 32U * 1024U * 1024U;
 	*virtual_size = i_size_read(file_inode(file));
 	if (meta_offset) {
 		struct vhdx_meta_header m_hdr;
@@ -133,13 +144,16 @@ static int vhdx_open(struct vdloop_device *lo, struct file *file, u64 *virtual_s
 					loff_t vpos = meta_offset + le32_to_cpu(m_ent.offset);
 					if (kernel_read(file, &vs, sizeof(vs), &vpos) == sizeof(vs))
 						*virtual_size = le64_to_cpu(vs);
-					break;
+				} else if (memcmp(m_ent.item_id, VHDX_FILE_PARAM_GUID, 16) == 0) {
+					struct vhdx_file_params fp;
+					loff_t fpos = meta_offset + le32_to_cpu(m_ent.offset);
+					if (kernel_read(file, &fp, sizeof(fp), &fpos) == sizeof(fp) &&
+					    le32_to_cpu(fp.block_size) >= 1024U * 1024U)
+						st->block_size = le32_to_cpu(fp.block_size);
 				}
 			}
 		}
 	}
-
-	st->block_size = 32U * 1024U * 1024U;
 	if (st->bat_entries) {
 		st->bat = kvmalloc_array(st->bat_entries, sizeof(u64), GFP_KERNEL);
 		if (!st->bat) {
