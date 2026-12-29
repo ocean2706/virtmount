@@ -431,11 +431,15 @@ static int open_foreign_if_applicable(const char *path, struct ublk_srv_state *s
 		memcpy(&gtes, h + 0x34, 4);
 		memcpy(&gd_sec, h + 0x38, 8);
 		uint64_t gsec64 = le64toh(grain_sec);
-		if (gsec64 == 0 || gsec64 > (UINT32_MAX / 512ULL)) { close(fd); return -1; }
+		uint64_t cap64 = le64toh(cap);
+		if (gsec64 == 0 || gsec64 > (UINT32_MAX / 512ULL) || cap64 > (UINT64_MAX / 512ULL)) {
+			close(fd);
+			return -1;
+		}
 		s->backend = FMT_VMDK;
 		s->f_fd = fd;
 		s->readonly = ro;
-		s->virtual_size = le64toh(cap) * 512ULL;
+		s->virtual_size = cap64 * 512ULL;
 		s->f_block_size = (uint32_t)(gsec64 * 512ULL);
 		s->f_vmdk_gtes_per_gt = le32toh(gtes);
 		s->f_vmdk_gd_off = le64toh(gd_sec) * 512ULL;
