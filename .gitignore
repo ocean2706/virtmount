@@ -9,6 +9,7 @@
 Module.symvers
 modules.order
 tools/vdlosetup
+tools/vdsnapshot
 *.vdi
 *.raw
 test.vdi
